@@ -32,11 +32,26 @@ TEMPLATE = PREVIEW / "template.html"
 SAMPLE = PREVIEW / "sample_data.json"
 MARKER = "/*__DATA__*/"
 
+# O sketch do Arduino exige que os fontes fiquem dentro da pasta do .ino, entao o
+# src/ ja mudou de lugar uma vez. Procura em vez de fixar o caminho.
+SRC_HINT = Path("ui") / "views" / "ui_splash.c"
+
+
+def find_src():
+    for candidate in [ROOT / "src"] + sorted(p / "src" for p in ROOT.iterdir() if p.is_dir()):
+        if (candidate / SRC_HINT).exists():
+            return candidate
+    raise ParseError(
+        "nao achei a pasta src/ do firmware (procurei por src/%s a partir de %s)"
+        % (SRC_HINT.as_posix(), ROOT)
+    )
+
 
 def build():
     """Gera dist/index.html e devolve o caminho."""
-    layout = parse_all(ROOT / "src")
-    assets = decode_dir(ROOT / "src" / "ui" / "assets")
+    src = find_src()
+    layout = parse_all(src)
+    assets = decode_dir(src / "ui" / "assets")
     sample = json.loads(SAMPLE.read_text(encoding="utf-8"))
 
     used = {
@@ -45,7 +60,10 @@ def build():
     }
     missing = used - set(assets)
     if missing:
-        raise ParseError("assets ausentes em src/ui/assets: %s" % ", ".join(sorted(missing)))
+        raise ParseError(
+            "assets ausentes em %s: %s"
+            % ((src / "ui" / "assets").relative_to(ROOT), ", ".join(sorted(missing)))
+        )
 
     images = {
         name: {
@@ -64,7 +82,7 @@ def build():
         "devices": sample["devices"],
         "meta": {
             "generated": datetime.now().strftime("%d/%m/%Y %H:%M"),
-            "source": "src/ui/views/*.c + src/ui/assets/ui_img_*.c",
+            "source": "%s/ui/views/*.c + %s/ui/assets/ui_img_*.c" % (src.relative_to(ROOT), src.relative_to(ROOT)),
         },
     }
 

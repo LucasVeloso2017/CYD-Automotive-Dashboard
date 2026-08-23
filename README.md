@@ -56,6 +56,36 @@ Bluetooth uses the built-in **BluetoothSerial** library from the ESP32 Arduino c
 
 Sketch size is large because of UI image assets (~88% of a 3 MB app partition). The default 1.3 MB partition will not fit.
 
+### `text section exceeds available space in board`
+
+```
+Sketch uses 2792372 bytes (213%) of program storage space. Maximum is 1310720 bytes.
+```
+
+`1310720` é a partição **padrão** — o Partition Scheme não está em Huge APP.
+No IDE: **Tools → Partition Scheme → Huge APP (3MB No OTA/1MB SPIFFS)**. Se essa opção
+não aparecer no menu, a placa selecionada não é **ESP32 Dev Module** (algumas placas
+não oferecem Huge APP).
+
+Não adianta enxugar o código: sem *nenhuma* imagem o binário ainda tem 1,44 MB
+(LVGL + Bluetooth Classic + TFT_eSPI), acima dos 1,31 MB da partição padrão.
+Colocar um `partitions.csv` na pasta do sketch também não resolve — ele troca o
+layout da flash, mas o limite conferido no build vem do menu.
+
+### Compilar sem depender do menu
+
+Os scripts npm fixam o FQBN com a partição certa, então não há o que esquecer:
+
+```sh
+npm run build                        # arduino-cli compile com Huge APP
+npm run ports                        # descobre a porta do CYD
+npm run upload -- -p /dev/cu.usbserial-10
+npm run monitor -- -p /dev/cu.usbserial-10
+```
+
+Requer [arduino-cli](https://arduino.github.io/arduino-cli/) e as libs já instaladas.
+O FQBN fica em `package.json` → `config.fqbn`.
+
 ### Upload tips
 
 1. Close Serial Monitor before uploading.
@@ -67,36 +97,45 @@ Sketch size is large because of UI image assets (~88% of a 3 MB app partition). 
 
 ```
 car-dashboard-remastered/
-├── car-dashboard-remastered.ino   # Bootstrap: display, touch, LVGL, BT
-├── preview/                       # Preview das telas no navegador (python3 preview/preview.py)
-└── src/
-    ├── gateway/
-    │   ├── bt_gateway.*          # Bluetooth Classic scan / connect / SPP I/O
-    │   ├── bt_device_data.h      # Scan results and connection state
-    │   ├── elm327_gateway.*      # ELM327 init + OBD2 PID polling
-    │   └── vehicle_data.h        # Shared live gauge values
-    └── ui/
-        ├── ui.c / ui.h           # UI init and splash animation
-        ├── ui_navigation.*       # Swipe between screens
-        ├── ui_mock_data.*        # Gauge rendering, max tracking, serial log
-        ├── views/
-        │   ├── ui_splash.*
-        │   ├── ui_nanomode.*
-        │   ├── ui_trackmode.*
-        │   └── ui_blelist.*
-        └── assets/               # SquareLine-exported images (LVGL 9)
+├── bootstrap/                     # Pasta do sketch — abra este diretório no Arduino IDE
+│   ├── bootstrap.ino              # Bootstrap: display, touch, LVGL, BT
+│   └── src/
+│       ├── gateway/
+│       │   ├── bt_gateway.*       # Bluetooth Classic scan / connect / SPP I/O
+│       │   ├── bt_device_data.h   # Scan results and connection state
+│       │   ├── elm327_gateway.*   # ELM327 init + OBD2 PID polling
+│       │   └── vehicle_data.h     # Shared live gauge values
+│       └── ui/
+│           ├── ui.c / ui.h        # UI init and splash animation
+│           ├── ui_navigation.*    # Swipe between screens
+│           ├── ui_mock_data.*     # Gauge rendering, max tracking, serial log
+│           ├── views/
+│           │   ├── ui_splash.*
+│           │   ├── ui_nanomode.*
+│           │   ├── ui_trackmode.*
+│           │   └── ui_blelist.*
+│           └── assets/            # SquareLine-exported images (LVGL 9)
+├── assets/                        # PNGs originais que geraram os assets LVGL
+├── package.json                   # Atalhos npm para o preview (sem dependências)
+└── preview/                       # Preview das telas no navegador (npm run preview)
 ```
+
+O `src/` fica **dentro** de `bootstrap/`: o Arduino só compila fontes dentro da pasta
+do sketch, e a pasta precisa ter o mesmo nome do `.ino`. Movê-lo para fora quebra o
+build com `fatal error: src/ui/ui.h: No such file or directory`.
 
 ## Preview no PC
 
 Antes de gravar no CYD dá para ver as telas no navegador:
 
 ```sh
-python3 preview/preview.py
+npm run preview
 ```
 
-O preview decodifica os assets de `src/ui/assets/` e lê coordenadas, fontes e
-formatações direto dos `.c` das views — detalhes em [`preview/README.md`](preview/README.md).
+Sem npm: `python3 preview/preview.py`. Não há dependências para instalar.
+
+O preview decodifica os assets de `bootstrap/src/ui/assets/` e lê coordenadas, fontes
+e formatações direto dos `.c` das views — detalhes em [`preview/README.md`](preview/README.md).
 
 ## Screens and navigation
 

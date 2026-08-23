@@ -1,0 +1,4 @@
+.DS_Store
+node_modules/
+preview/dist/
+__pycache__/

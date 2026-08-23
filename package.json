@@ -1,0 +1,21 @@
+{
+  "name": "car-dashboard-remastered",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Dashboard automotivo para ESP32 CYD (LVGL 9 + ELM327). Os scripts npm fixam o FQBN com a particao Huge APP e rodam o preview das telas no navegador.",
+  "scripts": {
+    "build": "arduino-cli compile --fqbn $npm_package_config_fqbn bootstrap",
+    "upload": "arduino-cli upload --fqbn $npm_package_config_fqbn bootstrap",
+    "monitor": "arduino-cli monitor -c baudrate=115200",
+    "ports": "arduino-cli board list",
+    "preview": "python3 preview/preview.py",
+    "preview:build": "python3 preview/preview.py --build",
+    "preview:port": "python3 preview/preview.py --port"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "config": {
+    "fqbn": "esp32:esp32:esp32:PartitionScheme=huge_app,FlashSize=4M,FlashMode=qio,UploadSpeed=115200"
+  }
+}
