@@ -28,7 +28,10 @@ static void nav_goto(int idx, lv_screen_load_anim_t anim)
 static void splash_timer_cb(lv_timer_t *timer)
 {
     (void)timer;
-    nav_goto(0, LV_SCR_LOAD_ANIM_FADE_ON);
+    /* MOVE em vez de FADE pelo mesmo motivo da animacao acima: o fade mistura
+     * duas telas cheias pixel a pixel, o move desliza telas opacas pelo blit
+     * rapido. Mesma duracao, fracao do custo. */
+    nav_goto(0, LV_SCR_LOAD_ANIM_MOVE_LEFT);
 }
 
 static void nav_pointer_event_cb(lv_event_t *e)
@@ -96,8 +99,12 @@ void ui_navigation_refresh_blelist(void)
 
 void ui_navigation_init(void)
 {
-    splash_Animation(ui_Image2, 0);
-
+    /* Sem fade-in. Com opacidade < 255 o LVGL sai do blit rapido e mistura
+     * pixel a pixel (lv_color_16_16_mix), entao o fade de 2 s custa ~60
+     * redesenhos da imagem inteira; numa splash de tela cheia isso arrastava
+     * o boot de forma bem visivel. Opaca, e uma copia direta, uma vez so.
+     * splash_Animation() segue definida: com uma splash pequena o fade e
+     * barato e basta chamar de novo aqui. */
     lv_timer_t *t = lv_timer_create(splash_timer_cb, SPLASH_DURATION_MS, NULL);
     lv_timer_set_repeat_count(t, 1);
 
