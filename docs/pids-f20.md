@@ -78,17 +78,38 @@ entao nao serve para saber se o carro e flex.
 O gateway ([elm327_gateway.cpp](../src/gateway/elm327_gateway.cpp)) usa o que
 foi medido aqui:
 
-- **Varios PIDs por pedido.** A DME responde a ate 6 PIDs num pedido so, no
-  mesmo tempo de um (~30 ms pelo ENET). Cada pedido leva as grandezas rapidas
-  (`0x0B`, `0x23`, `0x34`) e completa os 3 slots livres com as lentas em rodizio
-  (`0x05`, `0x42`, `0x0F`, `0x5C`, `0x52`, `0x33`): cada lenta vem a cada 2 pedidos.
-- **So a DME.** `ATSH7E0` endereca a DME, entao o pedido pode terminar com a
-  contagem de respostas (`010B23340F42051`) e o ELM327 devolve assim que ela
-  responde, sem esperar o timeout. `ATAT2` encurta o timeout quando a contagem
-  nao esta em uso. Leitura e apagamento de DTC voltam ao broadcast (`ATSH7DF`).
+- **Varios PIDs por pedido, comecando pelo que esta na tela.** A DME responde a
+  ate 6 PIDs num pedido so, no mesmo tempo de um (~30 ms pelo ENET). Cada pedido
+  leva as grandezas da tela ativa e completa os slots livres com as outras em
+  rodizio, para os maximos do trackmode seguirem andando:
+
+  | Tela | Em todo pedido |
+  |------|----------------|
+  | nanomode | `0x34`, `0x05`, `0x42` |
+  | trackmode | `0x34`, `0x0B`, `0x23`, `0x42`, `0x0F` (o `0x5C` abre o rodizio) |
+  | etanol | `0x52` |
+  | demais | nada: tudo em rodizio |
+
+  O boost usa o `0x33`, que fica no rodizio: o barometro nao muda a cada pedido.
+- **So a DME.** `ATSH7E0` endereca a DME; se o gateway do carro nao repassar, o
+  pedido vai em broadcast com o filtro `ATCRA7E8`. DME e cambio publicam `0x05` e
+  `0x42`, com valores diferentes (14,24 V e 13,87 V com poucos segundos de
+  diferenca, em marcha lenta, pelo ENET), e sem cabecalhos a ultima resposta
+  ficaria no gauge. Leitura e apagamento de DTC tiram o filtro e voltam ao
+  broadcast (`ATSH7DF`), para ouvir todas as centrais.
+- **Contagem em quadros.** Com uma central so, o pedido termina com o numero de
+  quadros CAN da resposta (`010B23340F42053`: 18 bytes, 3 quadros), e o ELM327
+  devolve assim que o ultimo chega, sem esperar o timeout. O ELM327 conta linhas:
+  com `1` ele cortaria a resposta no primeiro quadro.
 - **Escada de modos.** Se o adaptador cortar o multi-frame ou nao responder 3
-  vezes seguidas, desce para multi-PID sem contagem e, depois, um PID por vez.
-  O modo e a taxa real (pedidos/s) saem no serial a cada 5 s.
+  vezes seguidas, tira a contagem, depois o enderecamento, passa a respostas de um
+  quadro (ainda filtrando a DME), solta o filtro e por fim vai a um PID por vez. O
+  modo, a taxa real e os pedidos mudos saem no serial a cada 5 s.
+- **Pela tomada OBD, resposta longa fica muda.** No F20 com o ELM327 Bluetooth, o
+  7E0 da `NO DATA`, e pedidos de 6 PIDs nao voltam nem com o prompt. O init testa
+  isso com um pedido e ja comeca em respostas de um quadro. Pedido agrupado que fica
+  mudo diminui o limite de bytes do agrupado; com o modo provado, a espera por um
+  pedido mudo e de 500 ms.
 
 ## Como pedir
 

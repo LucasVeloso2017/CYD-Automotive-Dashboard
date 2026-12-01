@@ -1,5 +1,4 @@
 #include "../ui.h"
-#include "../ui_navigation.h"
 #include "../../display/display.h"
 
 /* Configuracoes: brilho do backlight e tela girada 180 graus.
@@ -75,12 +74,6 @@ static void switch_cb(lv_event_t *e)
 {
     (void)e;
     const bool want = lv_obj_has_state(sw, LV_STATE_CHECKED);
-    /* Um swipe que comecou em cima do switch ja trocou de tela; nao vale como toque. */
-    if (ui_navigation_swipe_consumed()) {
-        if (want) lv_obj_clear_state(sw, LV_STATE_CHECKED);
-        else      lv_obj_add_state(sw, LV_STATE_CHECKED);
-        return;
-    }
     display_set_flipped(want);
     /* O painel guarda o quadro antigo na orientacao antiga: redesenha tudo,
      * inclusive a barra de status na camada de cima. */

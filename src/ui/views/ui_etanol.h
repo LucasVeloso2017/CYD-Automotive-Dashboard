@@ -15,7 +15,7 @@ void ui_etanol_screen_destroy(void);
  *
  * Chamado pelo tick dos gauges (ui_mock_data.c) com o valor ja suavizado.
  *
- * @param pct        0..100; negativo = carro ainda nao publicou.
+ * @param pct        0..100; -1 = ainda nao chegou; -2 = o carro nao publica.
  * @param connected  ELM327 pronto; sem ele a tela volta ao estado vazio.
  */
 void ui_etanol_render(float pct, bool connected);

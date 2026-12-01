@@ -1,7 +1,6 @@
 #include "../ui.h"
 
 #if UI_ENABLE_WEB   /* ver ui.h: fora do build enquanto a flag for 0 */
-#include "../ui_navigation.h"
 #include "../../net/link.h"
 
 #include <stdio.h>
@@ -163,7 +162,6 @@ void ui_qr_screen_init(void)
     lv_obj_set_width(hint_lbl, 320 - 2 * QR_PAD_X);
     lv_label_set_long_mode(hint_lbl, LV_LABEL_LONG_WRAP);
 
-    ui_navigation_bind_pointer(ui_qr);
 
     drawn_once = false;
     drawn_qr[0] = '\0';

@@ -1,6 +1,7 @@
 #include "vehicle_profile.h"
 
 #include <stddef.h>
+#include <string.h>
 
 /* ---- Perfis -------------------------------------------------------------
  *
@@ -42,8 +43,32 @@ static const vehicle_profile_t BMW_F20_LCI = {
     "BMW 120i F20 LCI (B48)",
     "ATSP6\r",
     "ATSH7E0\r",
+    "ATCRA7E8\r",
     6,
     BMW_F20_LCI_METRICS,
+    (uint8_t)(sizeof(BMW_F20_LCI_METRICS) / sizeof(BMW_F20_LCI_METRICS[0])),
+};
+
+/* VW com motor TSI (EA211: up! TSI, Polo, Virtus, T-Cross...).
+ *
+ * Ponto de partida, ainda nao conferido no carro: o reconhecimento
+ * (obd_recon) roda na primeira conexao e diz quais destas PIDs a central do
+ * motor publica. Dai o perfil vale o mesmo que o do F20:
+ * - CAN 11 bit 500 kbps (ATSP6), central do motor em 7E0 (resposta 7E8). O
+ *   gateway J533 costuma repassar o enderecamento direto; se nao repassar, o
+ *   init cai sozinho para broadcast, como no F20.
+ * - ISO 15765-4 obriga a ECU de CAN a aceitar ate 6 PIDs por pedido; a escada
+ *   de modos desce se o adaptador nao acompanhar.
+ * - As fontes sao as mesmas: o plano so usa o que o bitmap confirmar. Oleo
+ *   (0x5C) e o mais provavel de faltar: a VW costuma deixa-lo so nos blocos de
+ *   medicao proprios dela. */
+static const vehicle_profile_t VW_TSI = {
+    "VW TSI (EA211)",
+    "ATSP6\r",
+    "ATSH7E0\r",
+    "ATCRA7E8\r",
+    6,
+    BMW_F20_LCI_METRICS,          /* mesmas fontes; o bitmap do carro decide */
     (uint8_t)(sizeof(BMW_F20_LCI_METRICS) / sizeof(BMW_F20_LCI_METRICS[0])),
 };
 
@@ -66,6 +91,7 @@ static const vehicle_profile_t GENERIC = {
     "Generico (OBD2)",
     NULL,                 /* ATSP0: deixa o ELM327 descobrir */
     NULL,
+    NULL,                 /* sem saber o endereco da central, nao filtra */
     1,
     GENERIC_METRICS,
     (uint8_t)(sizeof(GENERIC_METRICS) / sizeof(GENERIC_METRICS[0])),
@@ -73,15 +99,39 @@ static const vehicle_profile_t GENERIC = {
 
 /* Tabela em vez de #ifdef solto: as duas entradas ficam referenciadas, e o
  * compilador nao reclama do perfil que nao foi escolhido nesta build. */
-static const vehicle_profile_t *const PROFILES[] = { &BMW_F20_LCI, &GENERIC };
+static const vehicle_profile_t *const PROFILES[] = { &BMW_F20_LCI, &GENERIC, &VW_TSI };
+
+/* Perfil antes de saber o VIN: o da build. */
+static const vehicle_profile_t *_active =
+#ifdef VEHICLE_PROFILE_GENERIC
+    &GENERIC;
+#else
+    &BMW_F20_LCI;
+#endif
 
 const vehicle_profile_t *vehicle_profile(void)
 {
-#ifdef VEHICLE_PROFILE_GENERIC
-    return PROFILES[1];
-#else
-    return PROFILES[0];
-#endif
+    return _active;
+}
+
+/* WMI (3 primeiros caracteres do VIN) -> perfil. Montadoras no Brasil tem WMI
+ * proprio: 98M e a BMW de Araquari (o F20 do levantamento), 9BW a VW. */
+static const struct { const char *wmi; const vehicle_profile_t *profile; } WMI_MAP[] = {
+    { "98M", &BMW_F20_LCI }, { "WBA", &BMW_F20_LCI }, { "WBS", &BMW_F20_LCI }, { "WBY", &BMW_F20_LCI },
+    { "9BW", &VW_TSI }, { "WVW", &VW_TSI }, { "WV1", &VW_TSI }, { "WV2", &VW_TSI }, { "WVG", &VW_TSI },
+};
+
+const vehicle_profile_t *vp_select_for_vin(const char *vin)
+{
+    if (!vin || strlen(vin) < 3) return _active;       /* sem VIN: fica o que estava */
+    for (size_t i = 0; i < sizeof(WMI_MAP) / sizeof(WMI_MAP[0]); i++) {
+        if (strncmp(vin, WMI_MAP[i].wmi, 3) == 0) {
+            _active = WMI_MAP[i].profile;
+            return _active;
+        }
+    }
+    _active = PROFILES[1];                              /* montadora sem perfil: generico */
+    return _active;
 }
 
 /* ---- Suporte de PID ---------------------------------------------------- */
@@ -103,6 +153,40 @@ bool vp_pid_supported(const uint8_t support[][4], uint8_t have, uint8_t pid)
 bool vp_metric_fast(vp_metric_t metric)
 {
     return metric == VP_METRIC_MAP || metric == VP_METRIC_FUEL_RAIL || metric == VP_METRIC_LAMBDA;
+}
+
+void vp_split_for_screen(const uint8_t *pids, const vp_metric_t *metrics, uint8_t n,
+                         uint16_t on_screen, uint8_t fast_cap,
+                         uint8_t *fast, uint8_t *n_fast, uint8_t *slow, uint8_t *n_slow)
+{
+    *n_fast = *n_slow = 0;
+
+    /* Tres passadas para respeitar a prioridade: lambda, pe no acelerador, resto. */
+    for (uint8_t pass = 0; pass < 3; pass++) {
+        for (uint8_t i = 0; i < n; i++) {
+            const vp_metric_t m = metrics[i];
+            if (!(on_screen & (uint16_t)(1u << m))) continue;
+            const uint8_t tier = (m == VP_METRIC_LAMBDA) ? 0 : vp_metric_fast(m) ? 1 : 2;
+            if (tier != pass) continue;
+            if (*n_fast < fast_cap) fast[(*n_fast)++] = pids[i];
+            else                    slow[(*n_slow)++] = pids[i];
+        }
+    }
+    for (uint8_t i = 0; i < n; i++)
+        if (!(on_screen & (uint16_t)(1u << metrics[i]))) slow[(*n_slow)++] = pids[i];
+}
+
+uint8_t vp_response_frames(const uint8_t *pids, uint8_t n)
+{
+    if (!pids || n == 0) return 0;
+    unsigned bytes = 1;                      /* 0x41 */
+    for (uint8_t i = 0; i < n; i++) {
+        const uint8_t len = vp_pid_data_len(pids[i]);
+        if (len == 0) return 0;
+        bytes += 1u + len;
+    }
+    if (bytes <= 7) return 1;
+    return (uint8_t)(1u + (bytes - 6u + 6u) / 7u);   /* 6 no primeiro, 7 nos seguintes */
 }
 
 uint8_t vp_next_request(const uint8_t *fast, uint8_t n_fast,

@@ -10,6 +10,9 @@
 #include <freertos/task.h>
 #include <string.h>
 #include "vehicle_profile.h"
+#include "elm327_link.h"
+#include "obd_frames.h"
+#include "obd_recon.h"
 
 extern "C" {
     vehicle_data_t vehicle = {};
@@ -17,6 +20,22 @@ extern "C" {
 
 static volatile bool _ready = false;
 static volatile bool _init_pending = false;
+
+/* A sessao nao pode ficar parada com o Bluetooth de pe. Conectando sozinho no
+ * boot, o dongle costuma ser achado antes de o carro responder (ignicao recem
+ * ligada, central acordando, partida), e uma inicializacao que falhava nunca era
+ * repetida: "conectado", sem dados, ate reiniciar.
+ *
+ * Inicializacao que falha tenta de novo, com intervalo dobrando ate o teto: com o
+ * carro parado, cada tentativa e trafego no barramento, que precisa poder dormir.
+ * Sessao que ja funcionava e fica ELM327_STALL_MS sem leitura comeca de novo. */
+#define ELM327_RETRY_MIN_MS  2000
+#define ELM327_RETRY_MAX_MS  30000
+#define ELM327_STALL_MS      5000
+static volatile bool _init_failed = false;
+static uint32_t _init_backoff_ms = 0;
+static unsigned long _init_retry_at = 0;
+static unsigned long _last_good_ms = 0;
 
 static volatile bool _task_run = false;
 static TaskHandle_t _task = NULL;
@@ -40,12 +59,17 @@ static volatile dtc_clear_result_t _dtc_clear_result = DTC_CLEAR_NONE;
 static volatile uint8_t _dtc_clear_nrc = 0;
 static portMUX_TYPE _dtc_mux = portMUX_INITIALIZER_UNLOCKED;   /* a task escreve _dtc, a UI le */
 static bool _is_can = true;     /* ATDPN >= 6; muda o formato do 43/47/4A */
+static char _proto = '?';       /* digito do ATDPN */
+static char _vin[18] = "";      /* modo 09 PID 02; vazio em carro sem modo 09 */
+/* Chave do reconhecimento: o VIN, ou sem ele uma impressao digital dos bitmaps
+ * de suporte ("SEMVIN-<hex>"), para dois carros sem VIN nao dividirem arquivo. */
+static char _recon_key[40] = "";
 
-/* Pilha da task de polling. Era 8 kB; o caminho mais fundo (leitura de DTC:
- * hex[256] + buf[96] + Serial.printf sem float) fica bem abaixo de 2.5 kB, e
- * cada kB devolvido aqui e um kB a mais para o WiFi do portal. A sobra minima
- * real sai no serial depois do init e de cada leitura de DTC. */
-#define ELM327_TASK_STACK  4096
+/* Pilha da task de polling. Foi de 8 kB para 4 kB (DTC fica abaixo de 2,5 kB),
+ * e voltou a 6 kB com o reconhecimento de carro: o vsnprintf com float do
+ * obd_recon deixou so 1264 B de sobra no up! TSI. A sobra minima real sai no
+ * serial depois do init e de cada leitura de DTC. */
+#define ELM327_TASK_STACK  6144
 
 /* Plano de polling da sessao, montado no init a partir do perfil do veiculo e
  * dos bitmaps de PID suportado: so entra PID que o carro declarou.
@@ -53,29 +77,42 @@ static bool _is_can = true;     /* ATDPN >= 6; muda o formato do 43/47/4A */
  * O que manda na taxa de atualizacao e o numero de trocas na serial, nao o de
  * PIDs: cada troca custa a ida e volta pelo Bluetooth, o ELM327 e a ECU, e
  * medido no F20 (pelo ENET) 1 PID ou 6 PIDs num pedido levam os mesmos ~30 ms
- * na DME. Entao cada pedido leva as grandezas rapidas (boost, rampa, lambda)
- * e completa os slots com as lentas em rodizio (vp_next_request). */
+ * na DME. Entao cada pedido leva o que a tela mostra e completa os slots com o
+ * resto em rodizio (vp_split_for_screen, vp_next_request). */
 #define OBD2_PID_CAP     VP_METRIC_COUNT
 #define OBD2_REQ_MAX     6       /* 01 + 6 PIDs = 7 bytes, o maximo de um single frame */
+
+static uint8_t _plan[OBD2_PID_CAP];
+static vp_metric_t _plan_metrics[OBD2_PID_CAP];
+static uint8_t _plan_n = 0;
 
 static uint8_t _fast[OBD2_PID_CAP], _n_fast = 0;
 static uint8_t _slow[OBD2_PID_CAP], _n_slow = 0;
 static vp_sched_t _sched = {};
+
+/* Antes de a UI dizer o que mostra: o que segue o pe no acelerador. */
+#define OBD2_DEFAULT_SCREEN  ((uint16_t)((1u << VP_METRIC_LAMBDA) | (1u << VP_METRIC_MAP) | (1u << VP_METRIC_FUEL_RAIL)))
+static volatile uint16_t _screen_metrics = OBD2_DEFAULT_SCREEN;   /* a UI escreve, a task le */
+static uint16_t _applied_metrics = OBD2_DEFAULT_SCREEN;
 
 /* Escada de modos. A sessao comeca no mais rapido que o perfil permite e desce
  * um degrau quando nada util volta (OBD2_DEGRADE_AFTER pedidos seguidos sem
  * resposta ou com multi-frame cortado):
  *   MULTI_COUNT  varios PIDs + contagem de respostas ("...1"), so a DME (7E0):
  *                o ELM327 volta assim que ela responde, sem esperar o timeout;
- *   MULTI        varios PIDs, ELM327 espera o timeout (encurtado pelo ATAT2);
+ *   MULTI        varios PIDs, ELM327 espera o timeout (encurtado pelo ATAT1);
  *     ...e ainda em MULTI, o cabecalho fisico cai para broadcast (7DF): o
- *     gateway do carro pode nao repassar pedido enderecado direto a DME;
+ *     gateway do carro pode nao repassar pedido enderecado direto a DME. O
+ *     broadcast comeca filtrado (ATCRA7E8: so a resposta da DME, de novo com
+ *     contagem);
  *   PACKED       varios PIDs, mas so o que cabe na resposta de um quadro CAN
- *                (vp_next_request_packed): para o clone que corta resposta
- *                multi-frame no primeiro quadro, mas aceita varios PIDs. A
+ *                (vp_next_request_packed): para quem nao entrega resposta
+ *                multi-frame, como o F20 pela tomada OBD com este adaptador. A
  *                volta e [lambda] [turbo + rampa] [3 lentas]; em "um por vez"
  *                seria [turbo] [rampa] [lambda] [1 lenta], e o etanol vinha 1
- *                pedido em 24;
+ *                pedido em 24. Mantem o filtro: o defeito e o tamanho da
+ *                resposta, e sem filtro a contagem 1 nao vale. So se falhar
+ *                assim e que passa a aceitar todas as centrais;
  *   SINGLE       um PID por pedido, em broadcast, como era antes de tudo isto.
  * O ultimo degrau e o comportamento antigo, que funcionava: a escada nunca
  * pode terminar num estado pior que ele. */
@@ -85,21 +122,39 @@ static const char *const POLL_MODE_NAME[] = { "multi+contagem", "multi", "agrupa
 
 static poll_mode_t _mode = POLL_SINGLE;
 static uint8_t _bad_streak = 0;
+/* Respostas boas seguidas no modo atual. Com isso o modo esta provado: pedido sem
+ * resposta depois disso e o carro calado, nao o adaptador falhando, e nao desce a
+ * escada. Na partida, poucos segundos desciam todos os degraus, sem volta. */
+#define OBD2_MODE_PROVEN  10
+static uint8_t _mode_good = 0;
+/* Com o modo provado, resposta de um quadro chega bem antes disto: um pedido mudo
+ * nao pode segurar a volta inteira pelos 1,2 s do ELM327_CMD_TIMEOUT_MS. */
+#define OBD2_SF_TIMEOUT_MS  500
 static bool _physical = false;     /* ATSH do perfil ativo; false = broadcast 7DF */
+static bool _filtered = false;     /* broadcast com o filtro de recepcao do perfil */
 
-/* Contagem de respostas (o digito no fim do pedido) em MULTI_COUNT. So a DME:
- * 1. Em broadcast ela e aprendida: as primeiras OBD2_LEARN_ROUNDS voltas do
- * rodizio vao sem contagem, e o maior numero de ECUs que respondeu a um pedido
- * vira a contagem. Toda grandeza do plano passa pelo aprendizado, entao a
- * contagem cobre a ECU extra que responde a algum PID lento (o cambio no 0x05,
- * por exemplo). Sem ela, cada pedido em broadcast espera o timeout do ELM327
- * depois da ultima resposta — o que mais custava taxa depois que o F20 se
- * mostrou surdo ao 7E0. */
-#define OBD2_LEARN_ROUNDS  2
+/* Contagem de respostas: o digito no fim do pedido ("010B1") diz ao ELM327
+ * quantas linhas esperar, e ele devolve assim que elas chegam. Sem ela, todo
+ * pedido espera o timeout depois da ultima resposta — e o que segura a taxa em
+ * ~7 pedidos/s num adaptador Bluetooth.
+ *
+ * Vale em qualquer modo (multi, agrupado, um por vez). Com uma central so (7E0
+ * ou o filtro), _count e 1 e o digito sai de vp_response_frames: cada quadro de
+ * um multi-frame e uma linha. Em broadcast sem filtro ela e aprendida no modo
+ * em que o polling estiver: os primeiros pedidos vao sem contagem ate cada
+ * grandeza lenta passar OBD2_LEARN_SEEN vezes, e o maior numero de centrais que
+ * respondeu a um pedido vira a contagem — cobre a central extra que so responde
+ * a alguma PID lenta (o cambio no 0x05, por exemplo). No up! TSI so o motor
+ * (7E8) responde.
+ *
+ * Se o modo comecar a falhar com a contagem, ela sai antes de o modo descer
+ * (_no_count): a contagem nunca e o que derruba o polling para um degrau pior. */
+#define OBD2_LEARN_SEEN   2
+#define OBD2_LEARN_MAX    120       /* teto do aprendizado, em pedidos */
 static uint8_t _count = 0;          /* 0 = sem contagem */
 static uint8_t _learn_left = 0;     /* pedidos de aprendizado restantes */
-static uint8_t _learn_max = 0;      /* mais ECUs vistas num pedido durante o aprendizado */
-static bool    _learned = false;    /* ja aprendeu nesta sessao: nao reaprende depois de cair */
+static uint8_t _learn_max = 0;      /* mais centrais vistas num pedido durante o aprendizado */
+static bool    _learned = false;    /* contagem ja falhou neste modo: nao reaprende nele */
 
 /* Resposta crua dos pedidos que falham, no serial: sem o CYD no USB nao ha
  * outro jeito de saber o que o adaptador devolveu. Limitado por sessao. */
@@ -112,10 +167,16 @@ static uint8_t _bad_logs = 0;
 #define OBD2_RATE_LOG_MS  5000
 static uint32_t _rate_t0 = 0;
 static uint16_t _rate_n = 0;
-static uint16_t _rate_lambda = 0, _rate_boost = 0, _rate_eth = 0;
+static uint16_t _rate_lambda = 0, _rate_boost = 0, _rate_eth = 0, _rate_silent = 0;
 
 /* Bytes de resposta de um single frame CAN, sem o 0x41 (PCI + 7 de dado). */
 #define OBD2_SF_BUDGET  6
+/* Orcamento em uso no agrupado. Pedido de varios PIDs que fica mudo enquanto os
+ * outros respondem (no F20, os de resposta com o quadro cheio) encolhe o orcamento:
+ * OBD2_SILENT_SHRINK vezes e o proximo pedido daquele tamanho ja vai dividido. */
+#define OBD2_SILENT_SHRINK  2
+static uint8_t _sf_budget = OBD2_SF_BUDGET;
+static uint8_t _silent_fails = 0;
 
 /* Bitmaps de 0100 / 0120 / 0140, na ordem; `_support_have` diz quantos vieram. */
 static uint8_t _support[3][4];
@@ -209,6 +270,11 @@ static bool response_has_error(void)
     return strstr(_resp_buf, "NO DATA") || strstr(_resp_buf, "ERROR") || strstr(_resp_buf, "UNABLE");
 }
 
+/* elm327_link.h: troca crua para o reconhecimento, dentro desta task. */
+extern "C" bool elm327_xfer(const char *cmd, unsigned long timeout_ms) { return send_cmd(cmd, timeout_ms); }
+extern "C" const char *elm327_response(void) { return _resp_buf; }
+extern "C" bool elm327_response_error(void) { return response_has_error(); }
+
 static void notify_gauge_update(void)
 {
     vehicle.gauges.data_rev++;
@@ -221,13 +287,33 @@ static void apply_lambda(uint16_t raw)
     const float lambda = (float)raw / 32768.0f;
     if (lambda < 0.5f || lambda > 1.99f) return;
     vehicle.gauges.lambda = lambda;
+    vehicle.gauges.seen |= (uint16_t)(1u << VP_METRIC_LAMBDA);   /* so leitura valida conta */
 }
 
 /* Grava uma grandeza. `d` tem vp_pid_data_len(pid) bytes. Nao avisa a UI: quem
  * chama avisa uma vez por resposta, com todos os PIDs dela ja gravados. */
+/* Grandeza que a PID alimenta, para o bit `seen` (vehicle_data.h). */
+static int pid_metric(uint8_t pid)
+{
+    switch (pid) {
+    case 0x05: return VP_METRIC_WATER_TEMP;
+    case 0x42: return VP_METRIC_BATTERY;
+    case 0x0B: return VP_METRIC_MAP;
+    case 0x23: case 0x59: return VP_METRIC_FUEL_RAIL;
+    case 0x0F: return VP_METRIC_IAT;
+    case 0x5C: return VP_METRIC_OIL_TEMP;
+    case 0x34: case 0x24: return VP_METRIC_LAMBDA;
+    case 0x52: return VP_METRIC_ETHANOL;
+    case 0x33: return VP_METRIC_BARO;
+    default:   return -1;
+    }
+}
+
 static void apply_pid(uint8_t pid, const uint8_t *d)
 {
     const uint16_t ab = (uint16_t)((d[0] << 8) | (vp_pid_data_len(pid) >= 2 ? d[1] : 0));
+    const int metric = pid_metric(pid);
+    if (metric >= 0 && !(pid == 0x34 || pid == 0x24)) vehicle.gauges.seen |= (uint16_t)(1u << metric);
     switch (pid) {
     case 0x05:
         vehicle.gauges.water_temp_c = (float)d[0] - 40.0f;
@@ -391,47 +477,120 @@ static void set_broadcast(void)
     _physical = false;
 }
 
-/* Comeca a aprender quantas ECUs respondem em broadcast (ver _count). */
-static void start_learning(void)
+/* Filtro de recepcao do perfil. Clone antigo responde "?" e o broadcast segue sem ele. */
+static bool enable_rx_filter(void)
+{
+    const char *cmd = vehicle_profile()->rx_filter_cmd;
+    return cmd && _is_can && send_cmd(cmd, 800) && strstr(_resp_buf, "OK");
+}
+
+static void disable_rx_filter(void)
+{
+    send_cmd("ATAR\r", 800);
+    _filtered = false;
+}
+
+/* Divide o plano entre o que a tela mostra e o rodizio. No multi-PID as rapidas
+ * deixam um slot livre: com todos os 6 slots tomados, vp_next_request alterna
+ * [6 rapidas] e [1 lenta], e a tela cairia para a metade da taxa. */
+static void apply_screen_plan(void)
+{
+    _applied_metrics = _screen_metrics;
+    if (_plan_n == 0) return;
+    const uint8_t per_req = vehicle_profile()->pids_per_request;
+    const bool multi = (_mode == POLL_MULTI || _mode == POLL_MULTI_COUNT) && per_req >= 2;
+    vp_split_for_screen(_plan, _plan_metrics, _plan_n, _applied_metrics,
+                        multi ? (uint8_t)(per_req - 1) : OBD2_PID_CAP,
+                        _fast, &_n_fast, _slow, &_n_slow);
+    _sched = {};
+}
+
+/* Proximo pedido do modo corrente (PIDs em `pids`), avancando `st`. */
+static uint8_t next_request(vp_sched_t *st, uint8_t *pids)
 {
     const vehicle_profile_t *profile = vehicle_profile();
-    _count = 0;
+    uint8_t max = (_mode == POLL_SINGLE) ? 1 : profile->pids_per_request;
+    if (max > OBD2_REQ_MAX) max = OBD2_REQ_MAX;
+    if (max == 0) max = 1;
+    return (_mode == POLL_PACKED)
+        ? vp_next_request_packed(_fast, _n_fast, _slow, _n_slow, _sf_budget, max, st, pids)
+        : vp_next_request(_fast, _n_fast, _slow, _n_slow, max, st, pids);
+}
+
+/* Contagem do modo corrente (ver _count). Chamado a cada troca de modo. Com a
+ * DME enderecada ou filtrada, e 1 direto; em broadcast, mede quantos pedidos o
+ * agendador leva para cada lenta aparecer OBD2_LEARN_SEEN vezes, simulando-o. */
+static void start_learning(void)
+{
     _learn_max = 0;
     _learn_left = 0;
-    if (_learned || _physical || _mode != POLL_MULTI) return;
+    if (_physical || _filtered) {
+        _count = _learned ? 0 : 1;
+        return;
+    }
+    _count = 0;
+    if (_learned || _n_fast + _n_slow == 0) return;
 
-    uint8_t max = profile->pids_per_request > OBD2_REQ_MAX ? OBD2_REQ_MAX : profile->pids_per_request;
-    const uint8_t slots = (max > _n_fast) ? (uint8_t)(max - _n_fast) : 0;
-    if (slots == 0) return;
-    const uint8_t per_round = (uint8_t)((_n_slow + slots - 1) / slots);   /* pedidos por volta das lentas */
-    _learn_left = (uint8_t)(OBD2_LEARN_ROUNDS * (per_round ? per_round : 1));
+    vp_sched_t st = _sched;
+    uint8_t seen[OBD2_PID_CAP] = {};
+    uint8_t pids[OBD2_REQ_MAX];
+    unsigned req = 0;
+    while (req < OBD2_LEARN_MAX) {
+        const uint8_t n = next_request(&st, pids);
+        if (n == 0) break;
+        req++;
+        for (uint8_t i = 0; i < n; i++)
+            for (uint8_t k = 0; k < _n_slow; k++) if (_slow[k] == pids[i] && seen[k] < 255) seen[k]++;
+        bool all = true;
+        for (uint8_t k = 0; k < _n_slow; k++) if (seen[k] < OBD2_LEARN_SEEN) { all = false; break; }
+        if (all && req >= OBD2_LEARN_SEEN) break;
+    }
+    _learn_left = (uint8_t)req;
+}
+
+/* Digito de contagem do pedido, ou 0 para nao levar. No multi so em MULTI_COUNT;
+ * no agrupado e no um por vez, sempre que houver. Uma central: os quadros da
+ * resposta. Varias (aprendido em broadcast): uma linha por central. */
+static uint8_t count_digit(const uint8_t *pids, uint8_t n)
+{
+    if (_count == 0 || _mode == POLL_MULTI) return 0;
+    if (_count > 1) return _count;
+    const uint8_t frames = vp_response_frames(pids, n);
+    return frames <= 0x0F ? frames : 0;
+}
+
+/* Bytes da resposta, sem o 0x41: o que o pedido gasta do orcamento do quadro. */
+static uint8_t request_cost(const uint8_t *pids, uint8_t n)
+{
+    uint8_t used = 0;
+    for (uint8_t i = 0; i < n; i++) used = (uint8_t)(used + 1 + vp_pid_data_len(pids[i]));
+    return used;
 }
 
 /* Um pedido de modo 01 com os PIDs da vez. Devolve se veio algo util. */
 static bool poll_request(void)
 {
-    uint8_t pids[OBD2_REQ_MAX];
-    const vehicle_profile_t *profile = vehicle_profile();
-    uint8_t max = (_mode == POLL_SINGLE) ? 1 : profile->pids_per_request;
-    if (max > OBD2_REQ_MAX) max = OBD2_REQ_MAX;
-    if (max == 0) max = 1;
+    if (_screen_metrics != _applied_metrics) apply_screen_plan();    /* trocou de tela */
 
-    const uint8_t n = (_mode == POLL_PACKED)
-        ? vp_next_request_packed(_fast, _n_fast, _slow, _n_slow, OBD2_SF_BUDGET, max, &_sched, pids)
-        : vp_next_request(_fast, _n_fast, _slow, _n_slow, max, &_sched, pids);
+    uint8_t pids[OBD2_REQ_MAX];
+    const uint8_t n = next_request(&_sched, pids);
     if (n == 0) return false;
 
     char cmd[24];
     size_t k = (size_t)snprintf(cmd, sizeof(cmd), "01");
     for (uint8_t i = 0; i < n; i++) k += (size_t)snprintf(cmd + k, sizeof(cmd) - k, "%02X", pids[i]);
-    /* Digito impar no fim = quantas respostas esperar. So com cabecalho fisico:
-     * em broadcast nao se sabe quantas ECUs vao falar. */
-    if (_mode == POLL_MULTI_COUNT && _count > 0) k += (size_t)snprintf(cmd + k, sizeof(cmd) - k, "%X", _count);
+    const uint8_t digit = count_digit(pids, n);
+    if (digit > 0) k += (size_t)snprintf(cmd + k, sizeof(cmd) - k, "%X", digit);
     snprintf(cmd + k, sizeof(cmd) - k, "\r");
 
     bool ok = false, truncated = false;
     uint8_t msgs = 0;
-    if (send_cmd(cmd, ELM327_CMD_TIMEOUT_MS) && !response_has_error()) {
+    const bool one_frame = _mode == POLL_PACKED || _mode == POLL_SINGLE;
+    const unsigned long timeout = (one_frame && _mode_good >= OBD2_MODE_PROVEN) ? OBD2_SF_TIMEOUT_MS
+                                                                                : ELM327_CMD_TIMEOUT_MS;
+    const uint8_t cost = request_cost(pids, n);
+    const bool silent = !send_cmd(cmd, timeout);
+    if (!silent && !response_has_error()) {
         ok = parse_mode01_response(_resp_buf, &truncated, &msgs) > 0;
     }
 
@@ -442,17 +601,16 @@ static bool poll_request(void)
 
     if (ok && !truncated) {
         _bad_streak = 0;
+        if (n >= 2 && cost >= _sf_budget) _silent_fails = 0;
+        if (_mode_good < OBD2_MODE_PROVEN) _mode_good++;
         if (_learn_left > 0) {
             if (msgs > _learn_max) _learn_max = msgs;
-            if (--_learn_left == 0) {
-                _learned = true;
-                if (_learn_max >= 1 && _learn_max <= 0x0F) {
-                    _count = _learn_max;
-                    _mode = POLL_MULTI_COUNT;
-                    _sched = {};
-                }
-                Serial.printf("[ELM327] broadcast: %u ECU(s) respondem; %s\n", (unsigned)_learn_max,
-                              _count ? "usando contagem de respostas" : "sem contagem");
+            if (--_learn_left == 0 && _learn_max >= 1 && _learn_max <= 0x0F) {
+                _count = _learn_max;
+                _mode_good = 0;              /* com contagem e outra configuracao: prova de novo */
+                if (_mode == POLL_MULTI) _mode = POLL_MULTI_COUNT;   /* so o multi muda de nome */
+                Serial.printf("[ELM327] broadcast: %u central(is) respondem; contagem de respostas no modo %s\n",
+                              (unsigned)_learn_max, POLL_MODE_NAME[_mode]);
             }
         }
         return ok;
@@ -462,27 +620,59 @@ static bool poll_request(void)
         _bad_logs++;
         log_raw("[ELM327] sem leitura", cmd, _resp_buf);
     }
+    if (silent) {
+        _rate_silent++;
+        if (_mode == POLL_PACKED && n >= 2 && ++_silent_fails >= OBD2_SILENT_SHRINK) {
+            _silent_fails = 0;
+            _sf_budget = (uint8_t)(cost - 1);
+            Serial.printf("[ELM327] Pedido de %u bytes sem resposta: agrupado limitado a %u bytes\n",
+                          (unsigned)cost, (unsigned)_sf_budget);
+        }
+        /* Contagem de varias centrais vem do aprendizado e pode nao valer para todo
+         * pedido. Boas respostas no meio nao podem mante-la: sai no primeiro mudo. */
+        if (_count > 1) {
+            _count = 0;
+            _learn_left = 0;
+            _learned = true;
+            if (_mode == POLL_MULTI_COUNT) _mode = POLL_MULTI;
+            Serial.printf("[ELM327] Pedido mudo com contagem de centrais: sem contagem, modo %s\n", POLL_MODE_NAME[_mode]);
+        }
+    }
+    if (!ok && _mode_good >= OBD2_MODE_PROVEN) return false;   /* quem decide e o ELM327_STALL_MS */
     if (++_bad_streak < OBD2_DEGRADE_AFTER) return ok;
     _bad_streak = 0;
+    _mode_good = 0;
 
-    if (_mode == POLL_MULTI_COUNT) {
-        _mode = POLL_MULTI;              /* sem contagem; nao reaprende (_learned) */
+    if (_count > 0) {
+        /* Primeiro tira a contagem: o modo pode funcionar sem ela. */
         _count = 0;
+        _learn_left = 0;
         _learned = true;
-    } else if (_physical) {
-        set_broadcast();                 /* MULTI ou SINGLE ainda na DME: tenta o 7DF */
-        _mode = POLL_MULTI;
-        start_learning();
-    } else if (_mode == POLL_MULTI) {
-        _mode = POLL_PACKED;
-    } else if (_mode == POLL_PACKED) {
-        _mode = POLL_SINGLE;
+        if (_mode == POLL_MULTI_COUNT) _mode = POLL_MULTI;
     } else {
-        return ok;                       /* ja no ultimo degrau */
+        if (_physical) {
+            set_broadcast();             /* ainda na DME: tenta o 7DF, so com a resposta dela */
+            _filtered = enable_rx_filter();
+            _mode = _filtered ? POLL_MULTI_COUNT : POLL_MULTI;
+        } else if (_filtered && (_mode == POLL_MULTI || _mode == POLL_MULTI_COUNT)) {
+            _mode = POLL_PACKED;         /* resposta longa nao vem: encurta, ainda so com a DME */
+        } else if (_filtered) {
+            disable_rx_filter();         /* nem curta: aceita todas as centrais */
+        } else if (_mode == POLL_MULTI || _mode == POLL_MULTI_COUNT) {
+            _mode = POLL_PACKED;
+        } else if (_mode == POLL_PACKED) {
+            _mode = POLL_SINGLE;
+        } else {
+            return ok;                   /* ja no ultimo degrau, e sem contagem */
+        }
+        _learned = false;
+        _sched = {};
+        apply_screen_plan();             /* o teto de rapidas depende do modo */
+        start_learning();
     }
-    _sched = {};
-    Serial.printf("[ELM327] Sem leitura util: modo %s, %s\n", POLL_MODE_NAME[_mode],
-                  _physical ? "so a DME" : "broadcast");
+    Serial.printf("[ELM327] Sem leitura util: modo %s, %s, %s\n", POLL_MODE_NAME[_mode],
+                  _physical ? "so a DME" : _filtered ? "broadcast filtrado" : "broadcast",
+                  _count ? "com contagem" : "sem contagem");
     return ok;
 }
 
@@ -760,13 +950,19 @@ void elm327_test_set_plan(const uint8_t *fast, uint8_t n_fast,
     memcpy(_slow, slow, n_slow);
     _n_fast = n_fast;
     _n_slow = n_slow;
+    _plan_n = 0;                      /* plano fixo do teste: a tela nao o refaz */
     _sched = {};
     _mode = (poll_mode_t)mode;
+    _filtered = false;
     _physical = (mode == POLL_MULTI_COUNT);
     _count = _physical ? 1 : 0;
     _learned = false;
     _learn_left = 0;
+    _learn_max = 0;
     _bad_streak = 0;
+    _mode_good = 0;
+    _sf_budget = OBD2_SF_BUDGET;
+    _silent_fails = 0;
     _bad_logs = OBD2_BAD_LOG_MAX;     /* sem log de resposta crua nos testes */
     _baro_kpa = 0.0f;
 }
@@ -774,7 +970,11 @@ void elm327_test_set_plan(const uint8_t *fast, uint8_t n_fast,
 bool elm327_test_poll(void) { return poll_request(); }
 bool elm327_test_init(void) { return run_init_sequence(); }
 bool elm327_test_physical(void) { return _physical; }
+bool elm327_test_filtered(void) { return _filtered; }
 int  elm327_test_count(void) { return _count; }
+void elm327_test_set_count(int count) { _count = (uint8_t)count; }
+void elm327_test_dtc_bus(bool on);    /* dtc_bus vem depois deste bloco */
+void elm327_test_start_learning(void) { start_learning(); }
 int  elm327_test_mode(void) { return (int)_mode; }
 #endif
 
@@ -866,51 +1066,84 @@ static void discover_support(void)
         }
     }
 
-    /* Lambda abre a lista de rapidas. A resposta dela (41 34 A B C D) enche
-     * exatamente o primeiro quadro CAN: no multi-PID, um adaptador que corta a
-     * resposta no primeiro quadro ainda entrega a lambda; atras do turbo e da
-     * rampa ela caia no segundo quadro e se perdia — era a lambda que "nao
-     * atualizava". No agrupado, ela vai sozinha num pedido. */
-    _n_fast = _n_slow = 0;
-    for (uint8_t i = 0; i < n; i++)
-        if (plan_metrics[i] == VP_METRIC_LAMBDA) _fast[_n_fast++] = plan[i];
-    for (uint8_t i = 0; i < n; i++) {
-        if (plan_metrics[i] == VP_METRIC_LAMBDA) continue;
-        if (vp_metric_fast(plan_metrics[i])) _fast[_n_fast++] = plan[i];
-        else                                 _slow[_n_slow++] = plan[i];
-    }
-    _sched = {};
+    vehicle.gauges.avail = 0;
+    for (uint8_t i = 0; i < n; i++) vehicle.gauges.avail |= (uint16_t)(1u << plan_metrics[i]);
+
+    memcpy(_plan, plan, n);
+    memcpy(_plan_metrics, plan_metrics, n * sizeof(plan_metrics[0]));
+    _plan_n = n;
+    apply_screen_plan();
     _baro_kpa = 0.0f;      /* o 0x33 entra no rodizio; ate la, nivel do mar */
 
-    Serial.printf("[ELM327] Perfil %s: %u PIDs (%u rapidos, %u em rodizio)\n",
+    Serial.printf("[ELM327] Perfil %s: %u PIDs (%u da tela, %u em rodizio)\n",
                   profile->name, (unsigned)n, (unsigned)_n_fast, (unsigned)_n_slow);
+}
+
+/* VIN do 0902, ainda sem cabecalhos (ATH0). */
+static void read_vin(void)
+{
+    if (!send_cmd("0902\r", 3000) || response_has_error()) return;
+    static obd_msg_t vin_msgs[4];
+    const uint8_t n = obd_collect(_resp_buf, 0, vin_msgs, 4);
+    for (uint8_t i = 0; i < n && !_vin[0]; i++) obd_parse_vin(&vin_msgs[i], _vin);
+}
+
+/* Resposta longa funciona neste carro? Um pedido so, ja na conexao: no F20 ela fica
+ * muda, e descobrir pela escada custava ~11 s sem dados a cada ligada. So o silencio
+ * decide; NO DATA e outra resposta curta e fica por conta da escada. */
+static void probe_multi_frame(void)
+{
+    if (_mode != POLL_MULTI && _mode != POLL_MULTI_COUNT) return;
+    vp_sched_t st = _sched;
+    uint8_t pids[OBD2_REQ_MAX];
+    const uint8_t n = next_request(&st, pids);
+    if (n == 0 || vp_response_frames(pids, n) < 2) return;
+
+    char cmd[24];
+    size_t k = (size_t)snprintf(cmd, sizeof(cmd), "01");
+    for (uint8_t i = 0; i < n; i++) k += (size_t)snprintf(cmd + k, sizeof(cmd) - k, "%02X", pids[i]);
+    snprintf(cmd + k, sizeof(cmd) - k, "\r");
+    if (send_cmd(cmd, ELM327_CMD_TIMEOUT_MS)) return;
+
+    log_raw("[ELM327] Resposta longa muda, comecando no agrupado", cmd, _resp_buf);
+    _mode = POLL_PACKED;
+    apply_screen_plan();
+    start_learning();
 }
 
 static bool run_init_sequence(void)
 {
     Serial.println("[ELM327] Initializing...");
 
-    send_cmd("ATZ\r", 2500);
+    /* ATZ sem resposta: o adaptador nao esta falando, nao adianta seguir. */
+    if (!send_cmd("ATZ\r", 2500)) {
+        Serial.println("[ELM327] Adaptador nao respondeu ao ATZ");
+        return false;
+    }
     vTaskDelay(pdMS_TO_TICKS(400));
     send_cmd("ATE0\r", 800);
     send_cmd("ATL0\r", 800);
     send_cmd("ATS0\r", 800);
     send_cmd("ATH0\r", 800);
-    /* Timeout adaptativo agressivo: o ELM327 mede quanto a ECU demora e para
-     * de esperar logo depois disso, em vez dos ~200 ms fixos. E o que mais
-     * pesa por pedido quando a contagem de respostas nao esta em uso. */
-    send_cmd("ATAT2\r", 800);
+    /* Timeout adaptativo normal (ATAT1). O agressivo (ATAT2) cortava resposta
+     * um pouco mais lenta: no up! TSI metade dos "010B23" voltava NO DATA. A
+     * latencia quem resolve e a contagem de respostas (ver _count). */
+    send_cmd("ATAT1\r", 800);
 
     /* Protocolo do perfil quando conhecido (BMW F20 LCI: ISO 15765-4 CAN 11 bit
      * 500 kbps = ATSP6). Fixar evita a varredura do ATSP0 a cada conexao. */
     const vehicle_profile_t *profile = vehicle_profile();
     send_cmd(profile->protocol_cmd ? profile->protocol_cmd : "ATSP0\r", 1500);
 
-    if (!send_cmd("0100\r", 2500)) {
-        Serial.println("[ELM327] ECU timeout");
-        return false;
+    bool up = send_cmd("0100\r", 2500) && (strstr(_resp_buf, "41 00") || strstr(_resp_buf, "4100"));
+    if (!up && profile->protocol_cmd) {
+        /* O protocolo fixo e do carro que o perfil supoe (o da build, antes de
+         * ler o VIN). Outro carro pode falar outro: deixa o ELM327 procurar. */
+        Serial.println("[ELM327] Sem resposta no protocolo do perfil: tentando automatico (ATSP0)");
+        send_cmd("ATSP0\r", 1500);
+        up = send_cmd("0100\r", 8000) && (strstr(_resp_buf, "41 00") || strstr(_resp_buf, "4100"));
     }
-    if (!strstr(_resp_buf, "41 00") && !strstr(_resp_buf, "4100")) {
+    if (!up) {
         Serial.println("[ELM327] ECU not responding");
         return false;
     }
@@ -923,8 +1156,29 @@ static bool run_init_sequence(void)
         while (*p && !isxdigit((unsigned char)*p)) p++;
         if (*p == 'A' || *p == 'a') p++;
         if (isxdigit((unsigned char)*p)) _is_can = hexval(*p) >= 6;
+        _proto = *p ? (char)toupper((unsigned char)*p) : '?';
         Serial.printf("[ELM327] Protocolo %c (%s)\n", *p ? *p : '?', _is_can ? "CAN" : "K-line");
     }
+
+    /* VIN (modo 09 PID 02): escolhe o perfil pelo fabricante e e a chave do
+     * reconhecimento. Ainda em broadcast e sem cabecalhos, como no handshake. */
+    _vin[0] = '\0';
+    read_vin();
+    if (!_vin[0] && _is_can) {
+        /* O VIN vem sempre em varios quadros, e ha clone que nao manda sozinho o
+         * flow control que libera os quadros seguintes (no up! TSI, o VIN e os
+         * pedidos multi-PID voltavam vazios). Com o flow control fixado a mao
+         * (para 7E0, "continue, sem limite de bloco, sem espera"), muitos
+         * passam a receber. Se nao adiantar, volta ao automatico. */
+        send_cmd("ATFCSH7E0\r", 800);
+        send_cmd("ATFCSD300000\r", 800);
+        const bool fc = send_cmd("ATFCSM1\r", 800) && strstr(_resp_buf, "OK");
+        if (fc) read_vin();
+        if (fc && _vin[0]) Serial.println("[ELM327] Multi-frame so com flow control manual (ATFCSM1): mantido");
+        else if (fc) send_cmd("ATFCSM0\r", 800);
+    }
+    profile = vp_select_for_vin(_vin);
+    Serial.printf("[ELM327] VIN %s -> perfil %s\n", _vin[0] ? _vin : "(sem modo 09)", profile->name);
 
     /* Cabecalho fisico do perfil (F20: 7E0 = so a DME). Depois do handshake,
      * que em broadcast confirma o barramento; antes dos bitmaps, que assim
@@ -942,18 +1196,45 @@ static bool run_init_sequence(void)
         }
     }
 
+    /* Em broadcast a DME responde junto com o cambio: agua e tensao chegariam das
+     * duas, sem cabecalho para distinguir, e o gauge mostraria a ultima. O filtro
+     * deixa so a DME, o que tambem libera a contagem de respostas. Tambem precisa
+     * da prova: sem resposta filtrada, volta a aceitar todas. */
+    _filtered = false;
+    if (!_physical && enable_rx_filter()) {
+        _filtered = send_cmd("0100\r", 2500) && !response_has_error() &&
+                    (strstr(_resp_buf, "4100") || strstr(_resp_buf, "41 00"));
+        if (!_filtered) {
+            log_raw("[ELM327] DME nao responde com o filtro", "0100", _resp_buf);
+            disable_rx_filter();
+        }
+    }
+
     if (profile->pids_per_request <= 1) _mode = POLL_SINGLE;
-    else                                _mode = _physical ? POLL_MULTI_COUNT : POLL_MULTI;
-    _count = _physical ? 1 : 0;
+    else                                _mode = (_physical || _filtered) ? POLL_MULTI_COUNT : POLL_MULTI;
+    _count = 0;
     _learned = false;
     _bad_streak = 0;
+    _mode_good = 0;
     _bad_logs = 0;
+    _sf_budget = OBD2_SF_BUDGET;
+    _silent_fails = 0;
 
     discover_support();
     start_learning();                    /* depois do plano: o tamanho do aprendizado depende dele */
+    probe_multi_frame();
+
+    if (_vin[0]) {
+        snprintf(_recon_key, sizeof(_recon_key), "%s", _vin);
+    } else {
+        size_t k = (size_t)snprintf(_recon_key, sizeof(_recon_key), "SEMVIN-");
+        for (uint8_t b = 0; b < _support_have; b++)
+            for (uint8_t i = 0; i < 4 && k + 2 < sizeof(_recon_key); i++)
+                k += (size_t)snprintf(_recon_key + k, sizeof(_recon_key) - k, "%02X", _support[b][i]);
+    }
 
     Serial.printf("[ELM327] Ready, modo %s, %s\n", POLL_MODE_NAME[_mode],
-                  _physical ? "so a DME (7E0)" : "broadcast (7DF)");
+                  _physical ? "so a DME (7E0)" : _filtered ? "broadcast (7DF), so a DME (7E8)" : "broadcast (7DF)");
     return true;
 }
 
@@ -964,21 +1245,27 @@ static bool run_init_sequence(void)
  * - Timeout fixo e longo (ATAT0 + ATSTFF = ~1 s): o ATAT2 do polling aprende
  *   os ~30 ms de um modo 01 e cortaria o 04, que a DME leva centenas de ms
  *   para responder, e as ECUs mais lentas no 03.
- * Na volta, o mesmo estado do init: ATST padrao (32 = 200 ms), ATAT2 e o
+ * Na volta, o mesmo estado do init: ATST padrao (32 = 200 ms), ATAT1 e o
  * cabecalho do perfil. */
 static void dtc_bus(bool on)
 {
     const vehicle_profile_t *profile = vehicle_profile();
     if (on) {
         if (_physical) send_cmd("ATSH7DF\r", 800);
+        if (_filtered) send_cmd("ATAR\r", 800);      /* so a DME esconderia os codigos do resto */
         send_cmd("ATAT0\r", 800);
         send_cmd("ATSTFF\r", 800);
     } else {
         send_cmd("ATST32\r", 800);
-        send_cmd("ATAT2\r", 800);
+        send_cmd("ATAT1\r", 800);
         if (_physical) send_cmd(profile->header_cmd, 800);
+        if (_filtered) send_cmd(profile->rx_filter_cmd, 800);
     }
 }
+
+#ifdef ELM327_HOST_TEST
+void elm327_test_dtc_bus(bool on) { dtc_bus(on); }
+#endif
 
 static void log_rate(void)
 {
@@ -987,68 +1274,130 @@ static void log_rate(void)
     if (_rate_t0 == 0) _rate_t0 = now;
     if (now - _rate_t0 < OBD2_RATE_LOG_MS) return;
     const uint32_t span = now - _rate_t0;
-    Serial.printf("[ELM327] %u pedidos/s (modo %s) | lambda %.1f/s, turbo %.1f/s, etanol %.1f/s\n",
-                  (unsigned)(_rate_n * 1000u / span), POLL_MODE_NAME[_mode],
+    Serial.printf("[ELM327] %.1f pedidos/s, %u mudos (modo %s, %s, contagem %u) | lambda %.1f/s, turbo %.1f/s, etanol %.1f/s\n",
+                  _rate_n * 1000.0f / span, (unsigned)_rate_silent, POLL_MODE_NAME[_mode],
+                  _physical ? "so a DME" : _filtered ? "filtrado" : "broadcast", (unsigned)_count,
                   _rate_lambda * 1000.0f / span, _rate_boost * 1000.0f / span, _rate_eth * 1000.0f / span);
     _rate_t0 = now;
     _rate_n = 0;
-    _rate_lambda = _rate_boost = _rate_eth = 0;
+    _rate_lambda = _rate_boost = _rate_eth = _rate_silent = 0;
 }
+
+/* Reconhecimento (obd_recon) e volta ao barramento do polling: ele liga os
+ * cabecalhos e vai em broadcast, querendo ouvir todas as centrais; o polling
+ * quer ATH0, o cabecalho e o filtro dele. */
+static void run_recon(void)
+{
+    if (_filtered) send_cmd("ATAR\r", 800);
+    obd_recon_run(_recon_key, _proto, vehicle_profile()->name);
+    if (_physical) send_cmd(vehicle_profile()->header_cmd, 800);
+    else if (_is_can) send_cmd("ATSH7DF\r", 800);
+    if (_filtered) send_cmd(vehicle_profile()->rx_filter_cmd, 800);
+    _sched = {};
+    _bad_streak = 0;
+}
+
+/* Ultimo degrau: um PID por pedido, em broadcast sem filtro e sem contagem. */
+static bool ladder_exhausted(void)
+{
+    return _mode == POLL_SINGLE && _count == 0 && !_physical && !_filtered;
+}
+
+/* Uma passada da sessao: inicializa, atende pedidos ou faz um pedido de polling. */
+static void session_step(void)
+{
+    if (!bt_is_connected()) {
+        vTaskDelay(pdMS_TO_TICKS(200));
+        return;
+    }
+
+    if (_init_pending) {
+        _init_pending = false;
+        _ready = run_init_sequence();
+        if (_ready) {
+            _init_failed = false;
+            _init_backoff_ms = 0;
+            /* Carro novo (VIN sem arquivo na flash): reconhece antes de comecar
+             * o polling. Uma vez por carro; "recon refazer" no serial forca. */
+            if (obd_recon_should_run(_recon_key)) run_recon();
+            _last_good_ms = millis();
+        } else {
+            _init_backoff_ms = _init_backoff_ms ? _init_backoff_ms * 2 : ELM327_RETRY_MIN_MS;
+            if (_init_backoff_ms > ELM327_RETRY_MAX_MS) _init_backoff_ms = ELM327_RETRY_MAX_MS;
+            _init_retry_at = millis() + _init_backoff_ms;
+            _init_failed = true;
+            Serial.printf("[ELM327] Sem resposta do carro: nova tentativa em %lu s\n",
+                          (unsigned long)(_init_backoff_ms / 1000));
+        }
+        Serial.printf("[ELM327] pilha: sobra minima %u B de %u\n",
+                      (unsigned)uxTaskGetStackHighWaterMark(NULL), (unsigned)ELM327_TASK_STACK);
+        return;
+    }
+
+    if (!_ready) {
+        if (_init_failed && (long)(millis() - _init_retry_at) >= 0) _init_pending = true;
+        vTaskDelay(pdMS_TO_TICKS(200));
+        return;
+    }
+
+    /* DTC so sob demanda (tela DTC): a leitura periodica custava ~2 s de
+     * radio por minuto. Apagar sempre termina relendo, para a tela mostrar
+     * o que sobrou (codigos permanentes nao saem com o modo 04). */
+    if (_dtc_clear_request) {
+        _dtc_clear_request = false;
+        dtc_bus(true);
+        clear_dtcs();
+        _dtc_op = DTC_OP_READING;
+        vTaskDelay(pdMS_TO_TICKS(DTC_CLEAR_SETTLE_MS));
+        read_dtcs();
+        dtc_bus(false);
+        _dtc_op = DTC_OP_IDLE;
+        _last_good_ms = millis();
+        return;
+    }
+    if (obd_recon_pending()) {
+        run_recon();
+        _last_good_ms = millis();
+        return;
+    }
+    if (_dtc_request) {
+        _dtc_request = false;
+        dtc_bus(true);
+        read_dtcs();            /* ~10 comandos, ~2 s; o polling retoma em seguida */
+        dtc_bus(false);
+        _dtc_op = DTC_OP_IDLE;
+        Serial.printf("[ELM327] pilha: sobra minima %u B de %u\n",
+                      (unsigned)uxTaskGetStackHighWaterMark(NULL), (unsigned)ELM327_TASK_STACK);
+        _last_good_ms = millis();
+        return;
+    }
+
+    if (poll_request()) {
+        _last_good_ms = millis();
+    } else if (millis() - _last_good_ms >= ELM327_STALL_MS && (_mode_good >= OBD2_MODE_PROVEN || ladder_exhausted())) {
+        /* O carro calou: desligou, ou a partida derrubou o adaptador, que volta
+         * sem as configuracoes. Comeca de novo em vez de seguir perguntando. So
+         * com o modo provado ou a escada no fim: cada pedido mudo custa 1,2 s, e
+         * reiniciar antes interromperia a descida ate o modo que funciona. */
+        Serial.printf("[ELM327] Sem leitura ha %u s: reiniciando a sessao\n", (unsigned)(ELM327_STALL_MS / 1000));
+        elm327_init_session();
+        return;
+    }
+    log_rate();
+
+    /* So cede a CPU: a espera de verdade e a resposta do ELM327, dentro
+     * do read_response. Os 15 ms fixos de antes eram um terco do pedido. */
+    vTaskDelay(pdMS_TO_TICKS(1));
+}
+
+#ifdef ELM327_HOST_TEST
+void elm327_test_step(void) { session_step(); }
+#endif
 
 static void elm327_task(void *param)
 {
     (void)param;
-    while (_task_run) {
-        if (!bt_is_connected()) {
-            vTaskDelay(pdMS_TO_TICKS(200));
-            continue;
-        }
-
-        if (_init_pending) {
-            _init_pending = false;
-            _ready = run_init_sequence();
-            Serial.printf("[ELM327] pilha: sobra minima %u B de %u\n",
-                          (unsigned)uxTaskGetStackHighWaterMark(NULL), (unsigned)ELM327_TASK_STACK);
-            continue;
-        }
-
-        if (!_ready) {
-            vTaskDelay(pdMS_TO_TICKS(200));
-            continue;
-        }
-
-        /* DTC so sob demanda (tela DTC): a leitura periodica custava ~2 s de
-         * radio por minuto. Apagar sempre termina relendo, para a tela mostrar
-         * o que sobrou (codigos permanentes nao saem com o modo 04). */
-        if (_dtc_clear_request) {
-            _dtc_clear_request = false;
-            dtc_bus(true);
-            clear_dtcs();
-            _dtc_op = DTC_OP_READING;
-            vTaskDelay(pdMS_TO_TICKS(DTC_CLEAR_SETTLE_MS));
-            read_dtcs();
-            dtc_bus(false);
-            _dtc_op = DTC_OP_IDLE;
-            continue;
-        }
-        if (_dtc_request) {
-            _dtc_request = false;
-            dtc_bus(true);
-            read_dtcs();            /* ~10 comandos, ~2 s; o polling retoma em seguida */
-            dtc_bus(false);
-            _dtc_op = DTC_OP_IDLE;
-            Serial.printf("[ELM327] pilha: sobra minima %u B de %u\n",
-                          (unsigned)uxTaskGetStackHighWaterMark(NULL), (unsigned)ELM327_TASK_STACK);
-            continue;
-        }
-
-        poll_request();
-        log_rate();
-
-        /* So cede a CPU: a espera de verdade e a resposta do ELM327, dentro
-         * do read_response. Os 15 ms fixos de antes eram um terco do pedido. */
-        vTaskDelay(pdMS_TO_TICKS(1));
-    }
+    while (_task_run) session_step();
     _task = NULL;
     vTaskDelete(NULL);
 }
@@ -1073,6 +1422,7 @@ void elm327_init_session(void)
 {
     _init_pending = true;
     _ready = false;
+    _init_failed = false;
     _sched = {};
     _bad_streak = 0;
     _rate_t0 = 0;
@@ -1088,6 +1438,8 @@ void elm327_reset_session(void)
     _init_pending = false;
     _dtc_request = false;          /* pedido pendente nao atravessa a desconexao */
     _dtc_clear_request = false;
+    _init_failed = false;
+    _init_backoff_ms = 0;
     _dtc_op = DTC_OP_IDLE;
     _sched = {};
     _bad_streak = 0;
@@ -1098,6 +1450,8 @@ void elm327_reset_session(void)
 }
 
 bool elm327_is_ready(void) { return _ready; }
+void elm327_set_screen_metrics(uint16_t metrics) { _screen_metrics = metrics; }
+bool elm327_init_failed(void) { return _init_failed; }
 
 void elm327_loop(void)
 {

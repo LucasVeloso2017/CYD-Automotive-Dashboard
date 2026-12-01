@@ -1,12 +1,13 @@
 #include "bt_gateway.h"
+#include "bt_match.h"
 #include "elm327_gateway.h"
 
 #include <Arduino.h>
 #include <esp_heap_caps.h>
 #include <BluetoothSerial.h>
+#include <Preferences.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
-#include <ctype.h>
 #include <string.h>
 
 extern "C" {
@@ -23,26 +24,87 @@ static unsigned long _scan_started_at = 0;
 
 #define BT_SCAN_TIMEOUT_MS  12800
 
-/* Janela da conexao automatica (bt_autoconnect_start). O callback da busca
- * roda na task do Bluetooth: ele so marca o indice achado, e quem conecta e o
- * bt_loop, no loop do Arduino, pelo mesmo caminho do toque na lista. */
-static volatile bool     _auto_active = false;
-static volatile int8_t   _auto_found = -1;
-static volatile bool     _auto_hit = false;
-static unsigned long     _auto_deadline = 0;
+/* Busca ativa (bt_autoconnect_start): enquanto nao houver conexao, alterna
+ *
+ *   conectar direto no ultimo endereco -> busca de 12,8 s pelo nome -> de novo...
+ *
+ * sem prazo para acabar. O CYD liga junto com o carro, e o dongle pode ganhar
+ * energia depois; a conexao tambem pode cair com o carro andando.
+ *
+ * O callback da busca roda na task do Bluetooth: ele so marca o indice achado, e
+ * quem conecta e o bt_loop, no loop do Arduino, pelo mesmo caminho do toque na
+ * lista. */
+#define BT_AUTO_RETRY_MS  1000     /* folga entre tentativas, para o radio assentar */
 
-/* Nome de dongle OBD2: "OBDII", "OBD II", "OBD-II", "OBD2", "obdii_xxxx"...
- * Ignora caixa, espacos, hifen e sublinhado, e aceita sufixo depois. */
-static bool is_obd2_name(const char *name)
+static bool             _auto_on = false;
+static volatile int8_t  _auto_found = -1;
+static bool             _auto_direct_next = false;
+static unsigned long    _auto_next_ms = 0;
+
+/* Na NVS: o nome procurado e o ultimo endereco. Conectar direto no endereco nao
+ * depende de busca (que leva de 1 a 5 s para achar o dongle) e o nome vale para
+ * qualquer dongle novo com o mesmo nome. Sem nada salvo, procura BT_DEFAULT_TARGET;
+ * conectar pela lista em outro dispositivo faz dele o novo alvo. */
+#define BT_NVS_NS    "bt"
+#define BT_NVS_ADDR  "addr"
+#define BT_NVS_NAME  "name"
+
+static char _target[BT_DEVICE_NAME_LEN] = BT_DEFAULT_TARGET;
+static char _last_addr[BT_ADDR_LEN] = "";
+
+static void load_saved(void)
 {
-    char n[12];
-    size_t k = 0;
-    for (const char *p = name; *p && k < sizeof(n) - 1; p++) {
-        if (*p == ' ' || *p == '-' || *p == '_') continue;
-        n[k++] = (char)toupper((unsigned char)*p);
+    Preferences p;
+    if (!p.begin(BT_NVS_NS, true)) return;
+    String a = p.getString(BT_NVS_ADDR, ""), n = p.getString(BT_NVS_NAME, "");
+    p.end();
+    if (a.length() == BT_ADDR_LEN - 1) strncpy(_last_addr, a.c_str(), BT_ADDR_LEN - 1);
+    if (bt_name_is_real(n.c_str())) {
+        strncpy(_target, n.c_str(), BT_DEVICE_NAME_LEN - 1);
+        _target[BT_DEVICE_NAME_LEN - 1] = '\0';
     }
-    n[k] = '\0';
-    return strncmp(n, "OBDII", 5) == 0 || strncmp(n, "OBD2", 4) == 0;
+}
+
+static void save_last(const bt_scan_result_t *r)
+{
+    strncpy(_last_addr, r->addr, BT_ADDR_LEN - 1);
+    _last_addr[BT_ADDR_LEN - 1] = '\0';
+    const bool real = bt_name_is_real(r->name);
+    if (real) {
+        strncpy(_target, r->name, BT_DEVICE_NAME_LEN - 1);
+        _target[BT_DEVICE_NAME_LEN - 1] = '\0';
+    }
+
+    Preferences p;
+    if (!p.begin(BT_NVS_NS, false)) return;
+    if (p.getString(BT_NVS_ADDR, "") != r->addr) p.putString(BT_NVS_ADDR, r->addr);
+    if (real && p.getString(BT_NVS_NAME, "") != r->name) p.putString(BT_NVS_NAME, r->name);
+    p.end();
+}
+
+/* Indice do endereco na lista, ou -1. */
+static int find_in_list(const char *addr)
+{
+    for (uint8_t i = 0; i < bt_state.count; i++)
+        if (strncmp(bt_state.results[i].addr, addr, BT_ADDR_LEN) == 0) return i;
+    return -1;
+}
+
+/* Lugar para um dispositivo na lista, ou -1. Cheia, `force` toma o ultimo lugar:
+ * num estacionamento cheio de Bluetooth o dongle procurado nao pode ficar de fora. */
+static int list_slot(const char *addr, bool force)
+{
+    int idx = find_in_list(addr);
+    if (idx >= 0) return idx;
+    if (bt_state.count < BT_MAX_SCAN_RESULTS) return bt_state.count;
+    return force ? BT_MAX_SCAN_RESULTS - 1 : -1;
+}
+
+/* A tela le a lista no outro nucleo e so redesenha quando a contagem muda: o item
+ * novo so entra depois de preenchido, senao uma linha em branco ficaria la. */
+static void list_commit(int idx)
+{
+    if (idx >= bt_state.count) bt_state.count = (uint8_t)(idx + 1);
 }
 
 static void perform_connect(uint8_t scan_index);
@@ -59,32 +121,40 @@ static void connect_task(void *param)
 
 static void bt_scan_callback(BTAdvertisedDevice *dev)
 {
-    if (!dev || bt_state.count >= BT_MAX_SCAN_RESULTS) return;
+    if (!dev) return;
 
-    bt_scan_result_t *r = &bt_state.results[bt_state.count];
-
+    String addr = dev->getAddress().toString();
     std::string devName = dev->getName();
-    if (devName.length() > 0) {
+    const bool named = devName.length() > 0;
+    const bool target = named && bt_name_matches(devName.c_str(), _target);
+
+    const bool known = find_in_list(addr.c_str()) >= 0;
+    const int idx = list_slot(addr.c_str(), target);
+    if (idx < 0) return;
+
+    bt_scan_result_t *r = &bt_state.results[idx];
+    if (named) {
         strncpy(r->name, devName.c_str(), BT_DEVICE_NAME_LEN - 1);
         r->name[BT_DEVICE_NAME_LEN - 1] = '\0';
-    } else {
-        snprintf(r->name, BT_DEVICE_NAME_LEN, "Device %d", bt_state.count + 1);
+    } else if (!known) {
+        snprintf(r->name, BT_DEVICE_NAME_LEN, "Device %d", idx + 1);
     }
-
-    String addrStr = dev->getAddress().toString();
-    strncpy(r->addr, addrStr.c_str(), BT_ADDR_LEN - 1);
+    strncpy(r->addr, addr.c_str(), BT_ADDR_LEN - 1);
     r->addr[BT_ADDR_LEN - 1] = '\0';
     r->rssi = dev->getRSSI();
-
-    bt_state.count++;
+    list_commit(idx);
     Serial.printf("[BT] Found: %s (%s) %ddBm\n", r->name, r->addr, r->rssi);
 
-    if (_auto_active && _auto_found < 0 && devName.length() > 0 && is_obd2_name(r->name)) {
-        _auto_found = (int8_t)(bt_state.count - 1);
-        Serial.printf("[BT] Dongle OBD2 na busca automatica: %s\n", r->name);
+    if (_auto_on && target && _auto_found < 0) {
+        _auto_found = (int8_t)idx;
+        Serial.printf("[BT] Achei %s na busca ativa\n", r->name);
     }
 }
 
+/* So pelo endereco. O SerialBT.connect(nome) nao serve aqui: quando ele falha, o
+ * nome fica guardado na biblioteca e todo discoverAsync seguinte e recusado, ate
+ * o proximo connect por endereco. Depois de uma falha assim a busca nunca mais
+ * voltava, e alem disso ele segura a task por ate 32 s. */
 static bool connect_to_device(const bt_scan_result_t *r)
 {
     uint8_t addr[6];
@@ -93,18 +163,16 @@ static bool connect_to_device(const bt_scan_result_t *r)
         Serial.println("[BT] Invalid address format");
         return false;
     }
-
-    bool ok = SerialBT.connect(addr);
-    if (!ok && r->name[0] != '\0') {
-        Serial.printf("[BT] MAC connect failed, trying by name: %s\n", r->name);
-        ok = SerialBT.connect(r->name);
-    }
-    return ok;
+    return SerialBT.connect(addr);
 }
 
 static void perform_connect(uint8_t scan_index)
 {
-    if (scan_index >= bt_state.count) return;
+    if (scan_index >= bt_state.count) {
+        _connecting = false;
+        bt_state.connecting = false;
+        return;
+    }
 
     _connecting = true;
     bt_state.connecting = true;
@@ -132,6 +200,7 @@ static void perform_connect(uint8_t scan_index)
         strncpy(bt_state.connected_addr, r->addr, BT_ADDR_LEN - 1);
         bt_state.connected_addr[BT_ADDR_LEN - 1] = '\0';
         Serial.printf("[BT] Connected to %s\n", r->name);
+        save_last(r);
         /* O link SPP aberto aloca filas e buffers proprios: este e o pior
          * momento de heap do firmware, e e nele que o portal web tenta subir. */
         Serial.printf("[HEAP] %-22s livre %6u  maior bloco %6u\n", "com SPP conectado",
@@ -144,6 +213,7 @@ static void perform_connect(uint8_t scan_index)
         Serial.println("[BT] Connection failed");
     }
 
+    _auto_next_ms = millis() + BT_AUTO_RETRY_MS;
     _connecting = false;
     bt_state.connecting = false;
 }
@@ -168,17 +238,17 @@ void bt_init(void)
     Serial.println("[BT] Ready (Classic SPP master)");
 }
 
+/* Nao limpa a lista: a busca volta a cada ciclo, e o indice de um item nao pode
+ * mudar com a pessoa prestes a tocar nele. */
 void bt_start_scan(void)
 {
     if (!_initialized || _connecting || bt_state.connected) return;
     if (_scanning || bt_state.scanning) return;
 
-    bt_state.count = 0;
     bt_state.scanning = true;
     _scanning = true;
-    memset(bt_state.results, 0, sizeof(bt_state.results));
 
-    Serial.println("[BT] Scanning...");
+    Serial.printf("[BT] Scanning, procurando %s...\n", _target);
     _scan_started_at = millis();
     if (!SerialBT.discoverAsync(bt_scan_callback, BT_SCAN_TIMEOUT_MS)) {
         Serial.println("[BT] Scan start failed");
@@ -220,19 +290,52 @@ void bt_disconnect(void)
     bt_state.connected_addr[0] = '\0';
 }
 
-void bt_autoconnect_start(uint32_t window_ms)
+void bt_autoconnect_start(void)
 {
-    if (!_initialized || bt_state.connected || _connecting) return;
+    if (!_initialized || _auto_on) return;
+    load_saved();
+    _auto_on = true;
     _auto_found = -1;
-    _auto_hit = false;
-    _auto_deadline = millis() + window_ms;
-    _auto_active = true;
-    bt_start_scan();                /* no-op se a lista ja disparou a busca */
-    Serial.printf("[BT] Busca automatica por dongle OBD2 (%lu ms)\n", (unsigned long)window_ms);
+    _auto_direct_next = _last_addr[0] != '\0';
+    _auto_next_ms = millis();
+    Serial.printf("[BT] Busca ativa por %s%s%s\n", _target, _auto_direct_next ? ", ultimo endereco " : "", _last_addr);
 }
 
-bool bt_autoconnect_active(void) { return _auto_active; }
-bool bt_autoconnect_found(void)  { return _auto_hit; }
+/* Uma passada da busca ativa, no loop do Arduino. */
+static void auto_step(void)
+{
+    if (!_auto_on || bt_state.connected || _connecting || _connect_task || _pending_connect >= 0) return;
+
+    if (_auto_found >= 0) {
+        const int8_t idx = _auto_found;
+        _auto_found = -1;
+        _auto_direct_next = true;       /* se falhar, a proxima tentativa nao espera outra busca */
+        bt_connect((uint8_t)idx);       /* para a busca e conecta, como um toque na lista */
+        return;
+    }
+    if (_scanning || (long)(millis() - _auto_next_ms) < 0) return;
+
+    if (_auto_direct_next && _last_addr[0]) {
+        _auto_direct_next = false;
+        const bool known = find_in_list(_last_addr) >= 0;
+        const int idx = list_slot(_last_addr, true);
+        bt_scan_result_t *r = &bt_state.results[idx];
+        /* Lugar tomado de outro: o nome dele iria para a NVS ao conectar. */
+        if (!known || !bt_name_is_real(r->name)) {
+            strncpy(r->name, _target, BT_DEVICE_NAME_LEN - 1);
+            r->name[BT_DEVICE_NAME_LEN - 1] = '\0';
+        }
+        strncpy(r->addr, _last_addr, BT_ADDR_LEN - 1);
+        r->addr[BT_ADDR_LEN - 1] = '\0';
+        list_commit(idx);
+        bt_connect((uint8_t)idx);
+        return;
+    }
+
+    _auto_direct_next = true;
+    _auto_next_ms = millis() + BT_AUTO_RETRY_MS;   /* vale se a busca nem comecar */
+    bt_start_scan();
+}
 
 bool bt_is_connected(void) { return bt_state.connected; }
 bool bt_is_scanning(void) { return bt_state.scanning; }
@@ -259,6 +362,7 @@ void bt_loop(void)
 
     if (_scanning && (millis() - _scan_started_at >= BT_SCAN_TIMEOUT_MS)) {
         bt_stop_scan();
+        _auto_next_ms = millis() + BT_AUTO_RETRY_MS;
     }
 
     if (bt_state.connected && !SerialBT.connected()) {
@@ -268,23 +372,18 @@ void bt_loop(void)
         bt_state.connected_index = -1;
         bt_state.connected_name[0] = '\0';
         bt_state.connected_addr[0] = '\0';
-    } else if (!bt_state.connected && SerialBT.connected()) {
+        /* Primeiro o endereco. Depois de uma conexao que deu certo, a biblioteca
+         * recusa discoverAsync ate um connect por endereco terminar em falha. */
+        _auto_direct_next = true;
+        _auto_next_ms = millis() + BT_AUTO_RETRY_MS;
+    } else if (!bt_state.connected && !_connecting && SerialBT.connected()) {
         bt_state.connected = true;
         elm327_init_session();
     }
 
     elm327_loop();
 
-    if (_auto_active) {
-        if (_auto_found >= 0) {
-            _auto_active = false;
-            _auto_hit = true;
-            bt_connect((uint8_t)_auto_found);   /* para a busca e conecta, como um toque na lista */
-        } else if ((long)(millis() - _auto_deadline) >= 0) {
-            _auto_active = false;
-            Serial.println("[BT] Nenhum dongle OBD2 na janela: escolha na lista Bluetooth");
-        }
-    }
+    auto_step();
 
     if (_pending_connect >= 0 && !_connecting && _connect_task == NULL) {
         uint8_t idx = (uint8_t)_pending_connect;
@@ -297,3 +396,21 @@ void bt_loop(void)
         }
     }
 }
+
+#ifdef BT_HOST_TEST
+BluetoothSerial &bt_test_serial(void) { return SerialBT; }
+const char *bt_test_target(void) { return _target; }
+
+/* preview/test_bt.cpp: comeca de novo, como um boot. A NVS fica. */
+void bt_test_reboot(void)
+{
+    bt_state = {};
+    _initialized = _scanning = _connecting = _auto_on = _auto_direct_next = false;
+    _pending_connect = -1;
+    _connect_task = NULL;
+    _auto_found = -1;
+    _auto_next_ms = 0;
+    strncpy(_target, BT_DEFAULT_TARGET, BT_DEVICE_NAME_LEN);
+    _last_addr[0] = '\0';
+}
+#endif

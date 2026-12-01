@@ -25,7 +25,7 @@ extern "C" {
 #endif
 
 /* Pagina web pelo celular (tela do QR + link serial com o Wemos D1 mini, em
- * wemos-portal/). 0 = fora do build: a tela do QR sai do swipe e do binario, e
+ * wemos-portal/). 0 = fora do build: a tela do QR sai da navegacao e do binario, e
  * a serial para o Wemos (GPIO 27/22) nem e inicializada. O codigo fica no
  * fonte; para reativar, basta 1 (ou -DUI_ENABLE_WEB=1). O preview le esta flag. */
 #ifndef UI_ENABLE_WEB

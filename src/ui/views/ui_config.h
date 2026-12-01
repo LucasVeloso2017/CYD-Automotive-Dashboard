@@ -5,7 +5,7 @@
 extern "C" {
 #endif
 
-/* Configuracoes, ultima tela do swipe: brilho e rotacao de 180 graus. */
+/* Configuracoes, ultima tela da navegacao: brilho e rotacao de 180 graus. */
 extern lv_obj_t *ui_config;
 
 void ui_config_screen_init(void);

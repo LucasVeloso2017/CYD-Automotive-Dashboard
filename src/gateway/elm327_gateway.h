@@ -5,6 +5,9 @@
 extern "C" {
 #endif
 
+#include <stdbool.h>
+#include <stdint.h>
+
 #include "dtc_data.h"
 
 #define ELM327_CMD_TIMEOUT_MS  1200
@@ -13,6 +16,13 @@ void elm327_init_session(void);
 void elm327_reset_session(void);
 void elm327_loop(void);
 bool elm327_is_ready(void);
+/* Link Bluetooth de pe, mas o carro nao respondeu a inicializacao (ignicao
+ * desligada, por exemplo). A sessao segue tentando sozinha. */
+bool elm327_init_failed(void);
+
+/* O que a tela ativa mostra, em bits (1 << vp_metric_t). Esses PIDs passam a ir
+ * em todo pedido; o resto divide os slots que sobram. Vale no proximo pedido. */
+void elm327_set_screen_metrics(uint16_t metrics);
 
 /* DTCs sob demanda. Os pedidos sao atendidos pela task de polling, entre
  * duas trocas de PID (a serial e dela); leitura ~2 s, apagar + reler ~4 s.

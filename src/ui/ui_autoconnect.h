@@ -5,11 +5,10 @@
 extern "C" {
 #endif
 
-/* Loading do boot: busca o dongle OBD2 pelo nome e conecta sozinho.
- *
- * Uma camada por cima de tudo (lv_layer_top) com spinner, por no maximo
- * AUTOCONNECT_WINDOW_MS. Achou: conecta e a camada sai. Nao achou: a camada
- * sai do mesmo jeito e o usuario escolhe na lista Bluetooth. */
+/* Liga a busca ativa pelo dongle (bt_autoconnect_start) e a camada de progresso
+ * do reconhecimento de carro novo. A busca nao tem prazo, entao nao ha camada
+ * cobrindo a tela enquanto ela roda: a barra de status (ui_statusbar) mostra o
+ * que esta acontecendo e o toque continua livre. */
 void ui_autoconnect_init(void);
 
 #ifdef __cplusplus

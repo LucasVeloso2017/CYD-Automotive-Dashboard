@@ -18,6 +18,7 @@
 #include "bt_gateway.h"
 #include "elm327_gateway.h"
 #include "vehicle_data.h"
+#include "vehicle_profile.h"
 
 uint8_t elm327_test_parse(const char *resp, bool *truncated);   /* linkage C++, como no .cpp */
 void    elm327_test_set_plan(const uint8_t *fast, uint8_t n_fast,
@@ -25,11 +26,18 @@ void    elm327_test_set_plan(const uint8_t *fast, uint8_t n_fast,
 bool    elm327_test_poll(void);
 bool    elm327_test_init(void);
 bool    elm327_test_physical(void);
+bool    elm327_test_filtered(void);
+void    elm327_test_dtc_bus(bool on);
+void    elm327_test_step(void);
 int     elm327_test_count(void);
+void    elm327_test_start_learning(void);
 uint8_t elm327_test_parse_msgs(const char *resp);
 int     elm327_test_mode(void);
 
 enum { MULTI_COUNT = 0, MULTI = 1, PACKED = 2, SINGLE = 3 };
+void    elm327_test_set_count(int count);
+/* 2 mudos de 6 bytes encolhem o orcamento para 5, e o que sobra ja nao chega a 7. */
+#define OBD2_SHRINK_EXPECTED 2
 
 /* ---- stubs de Arduino / FreeRTOS / BT --------------------------------- */
 SerialStub Serial;
@@ -48,6 +56,23 @@ static std::map<std::string, std::string> g_script;   /* comando -> resposta */
 /* Respostas quando o cabecalho e 7E0 (vazio = o gateway do carro ignora o
  * pedido direto, que e o bug que deixou o painel em zero). */
 static std::map<std::string, std::string> g_script_7e0;
+/* Respostas com o filtro ATCRA7E8 ligado (vazio = o adaptador nao filtra direito). */
+static std::map<std::string, std::string> g_script_7e8;
+static bool g_filter = false;
+static std::string g_any_poll;                         /* resposta para comando fora do script */
+/* Carro em que resposta a partir deste tamanho (com o 0x41) fica muda, sem nem o
+ * prompt: o F20 pela tomada OBD. 0 = desligado. */
+static unsigned g_mute_from = 0;
+
+static unsigned response_size(const std::string &cmd)
+{
+    std::string hex = cmd.substr(0, cmd.find('\r'));
+    if (hex.size() % 2) hex.pop_back();              /* digito de contagem */
+    unsigned bytes = 1;
+    for (size_t i = 2; i + 1 < hex.size(); i += 2)
+        bytes += 1u + vp_pid_data_len((uint8_t)strtoul(hex.substr(i, 2).c_str(), NULL, 16));
+    return bytes;
+}
 static std::string g_header = "7DF";
 static std::string g_last_cmd;
 static std::string g_all_cmds;                         /* todos os comandos, em ordem */
@@ -62,10 +87,14 @@ void bt_serial_print(const char *cmd) {
     g_all_cmds += cmd;
     std::string c = cmd;
     if (c.rfind("ATSH", 0) == 0) { g_header = c.substr(4, 3); g_rx = "OK\r\r>"; g_rx_pos = 0; return; }
+    if (c == "ATCRA7E8\r") g_filter = true;
+    if (c == "ATAR\r" || c == "ATZ\r") g_filter = false;
+    if (c == "ATZ\r") g_header = "7DF";
     if (c.rfind("AT", 0) == 0) { g_rx = (c == "ATDPN\r") ? "A6\r\r>" : "OK\r\r>"; g_rx_pos = 0; return; }
-    const auto &m = (g_header == "7E0") ? g_script_7e0 : g_script;
+    if (g_mute_from && c.rfind("01", 0) == 0 && response_size(c) >= g_mute_from) { g_rx.clear(); g_rx_pos = 0; return; }
+    const auto &m = (g_header == "7E0") ? g_script_7e0 : g_filter ? g_script_7e8 : g_script;
     auto it = m.find(cmd);
-    g_rx = (it != m.end()) ? it->second : "NO DATA\r\r>";
+    g_rx = (it != m.end()) ? it->second : !g_any_poll.empty() ? g_any_poll : "NO DATA\r\r>";
     g_rx_pos = 0;
 }
 }
@@ -123,15 +152,32 @@ int main(void)
 
     printf("== pedido montado ==\n");
     elm327_test_set_plan(fast, 3, slow, 3, MULTI_COUNT);
-    g_script = { { "010B23340F42051\r", F20_MULTI } };
+    g_header = "7DF";
+    /* 18 bytes de resposta = 3 quadros: o digito e 3. Com "1" o ELM327 devolve so
+     * o primeiro quadro, e o firmware desistia da contagem para sempre. */
+    g_script = { { "010B23340F42053\r", F20_MULTI } };
     const uint32_t rev = vehicle.gauges.data_rev;
     CHECK(elm327_test_poll(), "pedido com resposta valida");
-    CHECK(g_last_cmd == "010B23340F42051\r", "comando: %s", g_last_cmd.c_str());
+    CHECK(g_last_cmd == "010B23340F42053\r", "comando: %s", g_last_cmd.c_str());
     CHECK(vehicle.gauges.data_rev == rev + 1, "uma notificacao por resposta, nao por PID");
+    CHECK(elm327_test_count() == 1, "resposta completa mantem a contagem");
+
+    printf("== contagem acompanha o tamanho do pedido ==\n");
+    {
+        const uint8_t only_lambda[] = { 0x34 };
+        elm327_test_set_plan(only_lambda, 1, NULL, 0, MULTI_COUNT);
+        g_script = { { "01341\r", "413485A08007\r\r>" } };
+        CHECK(elm327_test_poll() && g_last_cmd == "01341\r", "lambda sozinha cabe num quadro: %s", g_last_cmd.c_str());
+        const uint8_t two[] = { 0x34, 0x05, 0x42 };   /* 11 bytes: dois quadros */
+        elm327_test_set_plan(two, 3, NULL, 0, MULTI_COUNT);
+        g_script = { { "013405422\r", "00B\r0:413485A08007\r1:0561423278000000\r\r>" } };
+        CHECK(elm327_test_poll() && g_last_cmd == "013405422\r", "dois quadros: %s", g_last_cmd.c_str());
+        CHECK(near(vehicle.gauges.water_temp_c, 57.0f, 0.01f), "agua do segundo quadro: %.1f", vehicle.gauges.water_temp_c);
+    }
 
     printf("== escada de modos ==\n");
     elm327_test_set_plan(fast, 3, slow, 3, MULTI_COUNT);
-    g_script = { { "010B23340F42051\r", "012\r0:410B64230488\r\r>" } };   /* contagem corta o multi-frame */
+    g_script = { { "010B23340F42053\r", "012\r0:410B64230488\r\r>" } };   /* adaptador corta o multi-frame */
     for (int i = 0; i < 3; i++) elm327_test_poll();
     CHECK(elm327_test_mode() == MULTI, "3 truncados seguidos: tira a contagem (modo %d)", elm327_test_mode());
     g_script = { { "010B23340F4205\r", F20_MULTI } };
@@ -140,14 +186,28 @@ int main(void)
     CHECK(elm327_test_mode() == MULTI, "resposta boa nao desce de modo");
 
     g_script.clear();                                                       /* tudo NO DATA */
+    g_script_7e8.clear();
     g_all_cmds.clear();
     for (int i = 0; i < 3; i++) elm327_test_poll();
     CHECK(g_all_cmds.find("ATSH7DF\r") != std::string::npos,
           "DME muda em 7E0: antes de desistir do multi, tenta o broadcast");
-    CHECK(elm327_test_mode() == MULTI, "em broadcast ainda tenta varios PIDs (modo %d)", elm327_test_mode());
+    CHECK(g_all_cmds.find("ATCRA7E8\r") != std::string::npos, "o broadcast comeca so com a resposta da DME");
+    CHECK(elm327_test_filtered() && elm327_test_mode() == MULTI_COUNT && elm327_test_count() == 1,
+          "uma central so: volta a ter contagem (modo %d, contagem %d)", elm327_test_mode(), elm327_test_count());
     for (int i = 0; i < 3; i++) elm327_test_poll();
-    CHECK(elm327_test_mode() == PACKED, "multi sem resposta em broadcast: agrupado num quadro (modo %d)",
+    CHECK(elm327_test_filtered() && elm327_test_mode() == MULTI, "falhou: tira a contagem, mantem o filtro (modo %d)",
           elm327_test_mode());
+    for (int i = 0; i < 3; i++) elm327_test_poll();
+    CHECK(elm327_test_filtered() && elm327_test_mode() == PACKED && elm327_test_count() == 1,
+          "resposta longa nao vem: agrupado, ainda so com a DME (modo %d, contagem %d)", elm327_test_mode(), elm327_test_count());
+    for (int i = 0; i < 3; i++) elm327_test_poll();
+    CHECK(elm327_test_filtered() && elm327_test_mode() == PACKED && elm327_test_count() == 0,
+          "falhou: tira a contagem, mantem o filtro (modo %d, contagem %d)", elm327_test_mode(), elm327_test_count());
+    g_all_cmds.clear();
+    for (int i = 0; i < 3; i++) elm327_test_poll();
+    CHECK(!elm327_test_filtered() && g_all_cmds.find("ATAR\r") != std::string::npos,
+          "nem curta com filtro: aceita todas as centrais");
+    CHECK(elm327_test_mode() == PACKED, "sem filtro continua agrupando (modo %d)", elm327_test_mode());
     for (int i = 0; i < 3; i++) elm327_test_poll();
     CHECK(elm327_test_mode() == SINGLE, "nem agrupado: um PID por vez (modo %d)", elm327_test_mode());
     g_script = { { "010B\r", "410B64\r\r>" } };
@@ -172,6 +232,38 @@ int main(void)
         CHECK(elm327_test_mode() == PACKED, "respostas boas nao descem de modo");
     }
 
+    printf("== agrupado em broadcast: contagem sem trocar de modo ==\n");
+    {
+        /* O bug do up! TSI: o aprendizado terminava no agrupado e jogava o
+         * polling de volta para o multi, que o adaptador nao aguenta. */
+        const uint8_t fast_l[] = { 0x34, 0x0B, 0x23 };
+        elm327_test_set_plan(fast_l, 3, slow, 3, PACKED);    /* broadcast, sem contagem */
+        elm327_test_start_learning();
+        g_script = {
+            { "0134\r",   "4134859880 07\r\r>" },  { "01341\r",   "4134859880 07\r\r>" },
+            { "010B23\r", "410B64230488\r\r>" },   { "010B231\r", "410B64230488\r\r>" },
+            { "010F42\r", "410F474232 78\r\r>" },  { "010F421\r", "410F474232 78\r\r>" },
+            { "0105\r",   "410561\r\r>" },          { "01051\r",   "410561\r\r>" },
+            { "010F\r",   "410F47\r\r>" },          { "010F1\r",   "410F47\r\r>" },
+            { "014205\r", "41423278 0561\r\r>" },   { "0142051\r", "41423278 0561\r\r>" },
+        };
+        for (int i = 0; i < 12 && elm327_test_count() == 0; i++) elm327_test_poll();
+        CHECK(elm327_test_mode() == PACKED, "aprender no agrupado nao muda o modo (modo %d)", elm327_test_mode());
+        CHECK(elm327_test_count() == 1, "uma central respondendo: contagem 1 (veio %d)", elm327_test_count());
+        elm327_test_poll();
+        CHECK(g_last_cmd.size() >= 2 && g_last_cmd[g_last_cmd.size() - 2] == '1', "pedido agrupado com contagem: %s",
+              g_last_cmd.c_str());
+
+        /* contagem que falha sai antes de o modo descer */
+        g_script.clear();
+        for (int i = 0; i < 3; i++) elm327_test_poll();
+        CHECK(elm327_test_mode() == PACKED && elm327_test_count() == 0,
+              "falhou com contagem: tira a contagem e fica no agrupado (modo %d, contagem %d)",
+              elm327_test_mode(), elm327_test_count());
+        for (int i = 0; i < 3; i++) elm327_test_poll();
+        CHECK(elm327_test_mode() == SINGLE, "falhou sem contagem: desce (modo %d)", elm327_test_mode());
+    }
+
     printf("== lambda no primeiro quadro ==\n");
     {
         /* adaptador que corta o multi-frame no primeiro quadro: com a lambda na
@@ -190,9 +282,11 @@ int main(void)
             { "0140\r", "4140FED0C410\r\r>" },
         };
         g_script_7e0.clear();
+        g_script_7e8.clear();
         g_header = "7DF";
         CHECK(elm327_test_init(), "init tem que fechar mesmo sem resposta em 7E0");
         CHECK(!elm327_test_physical(), "sem resposta em 7E0 o polling tem que ficar em broadcast");
+        CHECK(!elm327_test_filtered(), "filtro sem resposta nao pode ficar ligado");
         CHECK(g_header == "7DF", "cabecalho final %s, esperava 7DF", g_header.c_str());
         CHECK(elm327_test_mode() == MULTI, "broadcast nao leva contagem de respostas (modo %d)", elm327_test_mode());
 
@@ -212,12 +306,225 @@ int main(void)
               "pedido com contagem aprendida: %s", g_last_cmd.c_str());
     }
 
+    printf("== init: 7E0 ignorado, broadcast filtrado na DME ==\n");
+    {
+        const std::map<std::string, std::string> dme = {
+            { "0100\r", "4100BE3FA813\r\r>" },
+            { "0120\r", "4120A007B011\r\r>" },
+            { "0140\r", "4140FED0C410\r\r>" },
+            { "01340B2305420F3\r", F20_MULTI },
+        };
+        g_script_7e0.clear();
+        g_script_7e8 = dme;
+        g_header = "7DF";
+        CHECK(elm327_test_init(), "init com filtro");
+        CHECK(!elm327_test_physical() && elm327_test_filtered(), "broadcast com a resposta so da DME");
+        CHECK(elm327_test_mode() == MULTI_COUNT, "uma central: contagem de respostas (modo %d)", elm327_test_mode());
+        CHECK(elm327_test_poll() && g_last_cmd == "01340B2305420F3\r", "pedido com os quadros da resposta: %s",
+              g_last_cmd.c_str());
+
+        g_all_cmds.clear();
+        elm327_test_dtc_bus(true);
+        CHECK(!g_filter && g_all_cmds.find("ATAR\r") != std::string::npos,
+              "DTC tem que ouvir todas as centrais, nao so a DME");
+        elm327_test_dtc_bus(false);
+        CHECK(g_filter, "polling volta a ouvir so a DME");
+    }
+
+    printf("== o que esta na tela vai em todo pedido ==\n");
+    {
+        const std::map<std::string, std::string> dme = {
+            { "0100\r", "4100BE3FA813\r\r>" },
+            { "0120\r", "4120A007B011\r\r>" },
+            { "0140\r", "4140FED0C410\r\r>" },
+        };
+        g_script_7e0 = dme;
+        g_script_7e8.clear();
+        g_header = "7DF";
+        const uint16_t nano = (1u << VP_METRIC_LAMBDA) | (1u << VP_METRIC_WATER_TEMP) | (1u << VP_METRIC_BATTERY);
+        elm327_set_screen_metrics(nano);
+        CHECK(elm327_test_init(), "init");
+        g_any_poll = "410561\r\r>";      /* qualquer pedido de modo 01 rende uma leitura */
+        for (int i = 0; i < 6; i++) {
+            elm327_test_poll();
+            CHECK(g_last_cmd.rfind("01340542", 0) == 0, "nanomode: lambda, agua e tensao em todo pedido: %s",
+                  g_last_cmd.c_str());
+        }
+        /* trocou de tela: vale no proximo pedido */
+        elm327_set_screen_metrics(1u << VP_METRIC_ETHANOL);
+        elm327_test_poll();
+        CHECK(g_last_cmd.rfind("0152", 0) == 0, "etanol abre o pedido da tela de etanol: %s", g_last_cmd.c_str());
+        /* sem gauge na tela o polling continua, para os maximos nao pararem */
+        elm327_set_screen_metrics(0);
+        elm327_test_poll();
+        CHECK(g_last_cmd.rfind("01", 0) == 0 && g_last_cmd.size() > 4, "sem nada na tela o rodizio segue: %s",
+              g_last_cmd.c_str());
+        /* devolve o padrao para os proximos blocos */
+        g_any_poll.clear();
+        elm327_set_screen_metrics((1u << VP_METRIC_LAMBDA) | (1u << VP_METRIC_MAP) | (1u << VP_METRIC_FUEL_RAIL));
+    }
+
+    printf("== carro sem responder na conexao: tenta de novo sozinho ==\n");
+    {
+        const std::map<std::string, std::string> dme = {
+            { "0100\r", "4100BE3FA813\r\r>" },
+            { "0120\r", "4120A007B011\r\r>" },
+            { "0140\r", "4140FED0C410\r\r>" },
+        };
+        g_script.clear();
+        g_script_7e0.clear();
+        g_script_7e8.clear();
+        g_any_poll.clear();
+        g_header = "7DF";
+        elm327_init_session();
+        elm327_test_step();
+        CHECK(!elm327_is_ready() && elm327_init_failed(), "ignicao desligada: sem sessao, e a tela sabe");
+
+        /* a primeira espera e de 2 s: antes disso, nada de bater no barramento */
+        g_all_cmds.clear();
+        elm327_test_step();
+        elm327_test_step();
+        CHECK(g_all_cmds.empty(), "ainda esperando: %s", g_all_cmds.c_str());
+        g_ms += 2100;
+        elm327_test_step();          /* venceu a espera */
+        elm327_test_step();          /* tentou e falhou de novo */
+        CHECK(g_all_cmds.find("ATZ\r") != std::string::npos, "tentou de novo depois da espera");
+        CHECK(elm327_init_failed(), "segue sem resposta");
+        g_ms += 3000;                /* a segunda espera dobrou: 3 s nao bastam */
+        g_all_cmds.clear();
+        elm327_test_step();
+        elm327_test_step();
+        CHECK(g_all_cmds.empty(), "intervalo dobrou: %s", g_all_cmds.c_str());
+
+        g_script = g_script_7e0 = dme;   /* ligou a ignicao */
+        g_any_poll = "410561\r\r>";
+        g_ms += 5100;
+        elm327_test_step();
+        elm327_test_step();
+        CHECK(elm327_is_ready() && !elm327_init_failed(), "carro respondeu: sessao de pe, sem reiniciar o CYD");
+        CHECK(elm327_test_mode() == MULTI_COUNT, "no modo mais rapido (modo %d)", elm327_test_mode());
+    }
+
+    printf("== carro cala com a sessao de pe: partida ou ignicao ==\n");
+    {
+        for (int i = 0; i < 12; i++) elm327_test_step();    /* prova o modo */
+        CHECK(elm327_is_ready() && elm327_test_physical(), "polling normal");
+        std::map<std::string, std::string> dme = g_script_7e0;
+        const std::string any = g_any_poll;
+        g_script.clear();
+        g_script_7e0.clear();
+        g_any_poll.clear();
+
+        for (int i = 0; i < 20; i++) { elm327_test_step(); g_ms += 50; }   /* ~1 s de silencio */
+        CHECK(elm327_test_mode() == MULTI_COUNT && elm327_test_physical() && elm327_test_count() == 1,
+              "silencio nao desce a escada (modo %d, contagem %d)", elm327_test_mode(), elm327_test_count());
+        CHECK(elm327_is_ready(), "1 s de silencio nao derruba a sessao");
+
+        g_ms += 5000;
+        elm327_test_step();
+        CHECK(!elm327_is_ready(), "5 s sem leitura: reinicia a sessao");
+        elm327_test_step();
+        CHECK(elm327_init_failed(), "carro ainda calado");
+
+        g_script = g_script_7e0 = dme;
+        g_any_poll = any;
+        g_ms += 2100;
+        elm327_test_step();
+        elm327_test_step();
+        CHECK(elm327_is_ready() && elm327_test_mode() == MULTI_COUNT, "voltou no modo mais rapido (modo %d)", elm327_test_mode());
+        elm327_test_step();
+        CHECK(vehicle.gauges.valid, "dados chegando de novo");
+        g_any_poll.clear();
+    }
+
+    printf("== nenhum modo provado: pedidos mudos descem a escada inteira antes de reiniciar ==\n");
+    {
+        elm327_test_set_plan(fast, 3, slow, 3, MULTI_COUNT);
+        g_script.clear();
+        g_script_7e0.clear();
+        g_script_7e8.clear();
+        g_any_poll.clear();
+        bool reached_single = false;
+        int steps = 0;
+        for (; steps < 40 && elm327_is_ready(); steps++) {
+            elm327_test_step();
+            g_ms += 1200;                /* o custo real de um pedido sem resposta */
+            if (elm327_test_mode() == SINGLE) reached_single = true;
+        }
+        CHECK(reached_single, "chegou ao ultimo degrau sem ser interrompido (%d pedidos)", steps);
+        CHECK(!elm327_is_ready(), "com a escada no fim, reinicia a sessao");
+    }
+
+    printf("== F20 pela tomada OBD: 7E0 ignorado, resposta longa muda, filtro funciona ==\n");
+    {
+        elm327_set_screen_metrics((1u << VP_METRIC_LAMBDA) | (1u << VP_METRIC_MAP) | (1u << VP_METRIC_FUEL_RAIL));
+        g_script_7e0.clear();
+        g_script = g_script_7e8 = {
+            { "0100\r", "4100BE3FA813\r\r>" },
+            { "0120\r", "4120A007B011\r\r>" },
+            { "0140\r", "4140FED0C410\r\r>" },
+        };
+        g_any_poll = "410561\r\r>";
+        g_header = "7DF";
+        g_mute_from = 8;                 /* so o multi-frame fica mudo */
+        CHECK(elm327_test_init(), "init");
+        CHECK(elm327_test_filtered() && elm327_test_mode() == PACKED && elm327_test_count() == 1,
+              "sai do init no agrupado, filtrado e com contagem (modo %d, contagem %d)", elm327_test_mode(), elm327_test_count());
+        CHECK(g_filter, "filtro ligado no ELM327");
+
+        g_mute_from = 7;                 /* o quadro cheio tambem, como no log do carro */
+        int muted = 0;
+        for (int i = 0; i < 40; i++) {
+            elm327_test_poll();
+            if (response_size(g_last_cmd) >= 7) muted++;
+        }
+        CHECK(muted == OBD2_SHRINK_EXPECTED, "pedidos que travam param depois de encolher (%d mudos)", muted);
+        g_all_cmds.clear();
+        for (int i = 0; i < 24; i++) {
+            elm327_test_poll();
+            CHECK(response_size(g_last_cmd) < 7, "nao volta ao tamanho que trava: %s", g_last_cmd.c_str());
+            CHECK(g_last_cmd.size() >= 2 && g_last_cmd[g_last_cmd.size() - 2] == '1', "contagem 1: %s", g_last_cmd.c_str());
+        }
+        CHECK(g_all_cmds.find("52") != std::string::npos, "etanol segue no rodizio: %s", g_all_cmds.c_str());
+        CHECK(elm327_test_mode() == PACKED && elm327_test_filtered(), "continua no agrupado filtrado (modo %d)", elm327_test_mode());
+        g_mute_from = 0;
+        g_any_poll.clear();
+    }
+
+    printf("== contagem de varias centrais sai no primeiro pedido mudo ==\n");
+    {
+        elm327_test_set_plan(fast, 3, slow, 3, PACKED);
+        g_script.clear();
+        g_any_poll = "410561\r\r>\r410562\r\r>";
+        elm327_test_set_count(2);
+        for (int i = 0; i < 12; i++) elm327_test_poll();      /* prova o modo */
+        CHECK(elm327_test_count() == 2, "contagem aprendida (veio %d)", elm327_test_count());
+        g_mute_from = 1;
+        elm327_test_poll();
+        g_mute_from = 0;
+        CHECK(elm327_test_count() == 0, "primeiro mudo tira a contagem, mesmo com o modo provado (veio %d)", elm327_test_count());
+        g_any_poll.clear();
+    }
+
+    printf("== modo ainda nao provado continua descendo ==\n");
+    {
+        elm327_test_set_plan(fast, 3, slow, 3, PACKED);
+        g_script.clear();
+        for (int i = 0; i < 3; i++) elm327_test_poll();
+        CHECK(elm327_test_mode() == SINGLE, "adaptador que nunca respondeu neste modo: desce (modo %d)", elm327_test_mode());
+    }
+
     printf("== init: DME responde em 7E0 ==\n");
     {
-        g_script_7e0 = g_script;
+        g_script = g_script_7e0 = {
+            { "0100\r", "4100BE3FA813\r\r>" },
+            { "0120\r", "4120A007B011\r\r>" },
+            { "0140\r", "4140FED0C410\r\r>" },
+        };
         g_header = "7DF";
         CHECK(elm327_test_init(), "init");
         CHECK(elm327_test_physical() && g_header == "7E0", "com resposta em 7E0 fica so na DME");
+        CHECK(!elm327_test_filtered(), "enderecado direto nao precisa de filtro");
         CHECK(elm327_test_mode() == MULTI_COUNT, "so a DME: contagem de respostas (modo %d)", elm327_test_mode());
     }
 

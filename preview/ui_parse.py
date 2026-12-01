@@ -198,8 +198,18 @@ def parse_navigation(ui_dir):
     c_src = _read(c_path)
     return {
         "splash_ms": int(_one(src, r"SPLASH_DURATION_MS\s+(\d+)", "SPLASH_DURATION_MS", path).group(1)),
-        "transition_ms": int(_one(src, r"SCREEN_TRANSITION_MS\s+(\d+)", "SCREEN_TRANSITION_MS", path).group(1)),
-        "swipe_px": int(_one(c_src, r"SWIPE_MIN_PX\s+(\d+)", "SWIPE_MIN_PX", c_path).group(1)),
+        "edge_w": int(_one(c_src, r"#define\s+NAV_EDGE_W\s+(\d+)", "NAV_EDGE_W", c_path).group(1)),
+        "edge_h": int(_one(c_src, r"#define\s+NAV_EDGE_H\s+(\d+)", "NAV_EDGE_H", c_path).group(1)),
+        "half_w": int(_one(c_src, r"#define\s+NAV_HALF_W\s+(\d+)", "NAV_HALF_W", c_path).group(1)),
+        "full_h": int(_one(c_src, r"#define\s+NAV_FULL_H\s+(\d+)", "NAV_FULL_H", c_path).group(1)),
+        "arrow_margin": int(_one(c_src, r"#define\s+NAV_ARROW_MARGIN\s+(\d+)", "NAV_ARROW_MARGIN", c_path).group(1)),
+        "arrow_opa": int(_one(c_src, r"#define\s+NAV_ARROW_OPA\s+LV_OPA_(\d+)", "NAV_ARROW_OPA", c_path).group(1)),
+        # Telas so de leitura: a tela inteira e botao.
+        "gauge_screens": re.findall(
+            r"^\s*&(ui_\w+)",
+            _one(c_src, r"(?s)nav_gauge_screens\[\]\s*=\s*\{(.*?)\n\};", "telas so de leitura", c_path).group(1),
+            re.M,
+        ),
         # Um &ui_* por linha da lista nav_screens[]; blocos "#if FLAG" de ui.h
         # que estao em 0 saem, como sairiam no pre-processador.
         "order": re.findall(
@@ -227,7 +237,7 @@ def _drop_disabled(text, ui_dir):
 
 
 def parse_statusbar(ui_dir):
-    """Alinhamento, margens, fonte e cor do icone de Bluetooth (ui_statusbar.c)."""
+    """Alinhamento, margens, fonte, cores e texto da busca (ui_statusbar.c)."""
     path = Path(ui_dir) / "ui_statusbar.c"
     src = _read(path)
 
@@ -240,6 +250,8 @@ def parse_statusbar(ui_dir):
         "margin_y": define("STATUSBAR_MARGIN_Y"),
         "font": int(_one(src, r"&lv_font_montserrat_(\d+)", "fonte da barra", path).group(1)),
         "color_bt": "#%06X" % define("STATUSBAR_COLOR_BT"),
+        "color_wait": "#%06X" % define("STATUSBAR_COLOR_WAIT"),
+        "search_text": _one(src, r'return "(Buscando) "', "texto da busca", path).group(1),
         "align": _one(src, r"#define\s+STATUSBAR_ALIGN\s+LV_ALIGN_TOP_(LEFT|MID|RIGHT)", "STATUSBAR_ALIGN", path).group(1).lower(),
     }
 

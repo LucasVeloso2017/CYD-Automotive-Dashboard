@@ -49,14 +49,29 @@ typedef struct {
      *  Com uma ECU so respondendo, o pedido pode levar a contagem de respostas
      *  e o ELM327 devolve assim que ela chega, sem esperar o timeout. */
     const char *header_cmd;
+    /** Filtro de recepcao para o broadcast (ex.: "ATCRA7E8\r" = so a resposta da
+     *  DME); NULL aceita todas. Sem cabecalhos (ATH0) nao ha como saber quem
+     *  respondeu: DME e cambio publicam agua e tensao, e a ultima resposta
+     *  ficaria no gauge. Com uma central so, tambem vale a contagem de respostas. */
+    const char *rx_filter_cmd;
     /** Quantos PIDs cabem num pedido de modo 01 (1..6). 1 = um por pedido. */
     uint8_t pids_per_request;
     const vp_metric_sources_t *metrics;
     uint8_t metric_count;
 } vehicle_profile_t;
 
-/** Perfil ativo da build (ver VEHICLE_PROFILE_BMW_F20_LCI). */
+/** Perfil ativo: o da build ate o VIN ser lido, depois o do fabricante. */
 const vehicle_profile_t *vehicle_profile(void);
+
+/**
+ * Escolhe o perfil pelo fabricante (WMI, os 3 primeiros caracteres do VIN).
+ *
+ * BMW -> perfil do F20; VW -> VW TSI; outro fabricante -> generico. VIN vazio
+ * ou curto nao muda nada (carro antigo sem modo 09).
+ *
+ * @return O perfil ativo depois da escolha.
+ */
+const vehicle_profile_t *vp_select_for_vin(const char *vin);
 
 /**
  * O PID aparece como suportado nos bitmaps de 0100/0120/0140?
@@ -78,6 +93,46 @@ bool vp_pid_supported(const uint8_t support[][4], uint8_t have, uint8_t pid);
  * movem em segundos ou minutos e dividem, em rodizio, os slots que sobram.
  */
 bool vp_metric_fast(vp_metric_t metric);
+
+/**
+ * Separa o plano da sessao pelo que esta na tela.
+ *
+ * O que a tela mostra vai em todo pedido; o resto divide, em rodizio, os slots
+ * que sobram, para os maximos do trackmode e o barometro nao pararem quando se
+ * esta em outra tela. Sem nada na tela (DTC, configuracoes), tudo faz rodizio.
+ *
+ * Ordem das rapidas: lambda primeiro (a resposta dela enche o primeiro quadro
+ * CAN, e um adaptador que corta o multi-frame ainda a entrega), depois o que
+ * segue o pe no acelerador (vp_metric_fast), depois o resto da tela. O que passa
+ * de `fast_cap` abre a lista de lentas: e o proximo da vez, antes do que nao
+ * esta na tela.
+ *
+ * @param pids,metrics,n  Plano da sessao (vp_build_plan).
+ * @param on_screen       Bits (1 << vp_metric_t) do que a tela mostra.
+ * @param fast_cap        Teto de rapidas. No multi-PID, um a menos que os PIDs
+ *                        por pedido: sobrar um slot mantem o rodizio andando em
+ *                        todo pedido.
+ * @param fast,n_fast     Saida; `fast` com espaco para `n` PIDs.
+ * @param slow,n_slow     Saida; `slow` com espaco para `n` PIDs.
+ */
+void vp_split_for_screen(const uint8_t *pids, const vp_metric_t *metrics, uint8_t n,
+                         uint16_t on_screen, uint8_t fast_cap,
+                         uint8_t *fast, uint8_t *n_fast, uint8_t *slow, uint8_t *n_slow);
+
+/**
+ * Quantos quadros CAN volta a resposta deste pedido de modo 01.
+ *
+ * E o digito de contagem do pedido: o ELM327 conta linhas, e cada quadro de uma
+ * resposta multi-frame e uma linha. Pedir "1" num pedido de 3 quadros corta a
+ * resposta no primeiro. Com o numero certo ele devolve assim que o ultimo chega,
+ * sem esperar o timeout depois da resposta, que e o que mais segura a taxa.
+ *
+ * Tamanho: 0x41 + (PID + dados) de cada um. Ate 7 bytes vao num quadro; acima,
+ * o primeiro leva 6 e cada um dos seguintes leva 7.
+ *
+ * @return 0 se houver PID de tamanho desconhecido (nao da para contar).
+ */
+uint8_t vp_response_frames(const uint8_t *pids, uint8_t n);
 
 /** Rodizio do agendador de pedidos (ver vp_next_request). Zere para comecar. */
 typedef struct {

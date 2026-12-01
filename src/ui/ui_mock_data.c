@@ -3,6 +3,7 @@
 #include "../gateway/bt_gateway.h"
 #include "../gateway/elm327_gateway.h"
 #include "../gateway/vehicle_data.h"
+#include "../gateway/vehicle_profile.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -15,19 +16,21 @@
  * ponteiro do TSI Display (tsidisplay.com, demo).
  *
  * A cada quadro o valor exibido vence uma fracao fixa da distancia ate o
- * lido: rapido quando a diferenca e grande, freando ao chegar (ease-out). Com
- * leituras a ~10 por segundo, a proxima chega com o numero ainda em
- * movimento, e ele nunca para em degrau.
+ * lido: rapido quando a diferenca e grande, freando ao chegar (ease-out). O
+ * ultimo digito ainda corre em vez de pular.
  *
  * SMOOTH_ALPHA e a fracao por quadro a 60 fps. Para nao depender da taxa de
  * quadros (um quadro atrasado nao pode virar tranco), o passo usa o tempo
  * real do quadro: k = 1 - (1 - alpha)^(dt * 60). A 60 fps da exatamente
- * alpha; a 30 fps, o equivalente a dois quadros de 60. 0.12 da uma constante
- * de tempo de ~130 ms.
+ * alpha; a 30 fps, o equivalente a dois quadros de 60.
+ *
+ * 0.30 da uma constante de tempo de ~47 ms: 95 % do caminho em ~140 ms. Era
+ * 0.12 (~130 ms, 95 % em ~390 ms), que somava quase meio segundo de atraso a
+ * cada leitura, com o pedal ja em outro lugar.
  *
  * A primeira leitura de cada sessao entra sem rampa (snap): subir de 0 ate a
  * temperatura da agua com o motor quente seria segundos de numero errado. */
-#define SMOOTH_ALPHA       0.12f
+#define SMOOTH_ALPHA       0.30f
 #define SMOOTH_DT_MAX_S    0.05f    /* quadro muito atrasado (troca de tela): no maximo 3 quadros de passo */
 
 typedef struct {
@@ -252,6 +255,55 @@ static void log_gauges(uint32_t now)
     );
 }
 
+#define SEEN(m)   ((vehicle.gauges.seen & (1u << (m))) != 0)
+#define AVAIL(m)  ((vehicle.gauges.avail & (1u << (m))) != 0)
+
+/* Qual grandeza alimenta cada rotulo. */
+static const struct { uint8_t metric; uint8_t slot; lv_obj_t **obj; } LABEL_METRICS[] = {
+    { VP_METRIC_LAMBDA,     LBL_LAMBDA_NANO,  &ui_lambdanano },
+    { VP_METRIC_LAMBDA,     LBL_LAMBDA_TRACK, &ui_lambdatrack },
+    { VP_METRIC_WATER_TEMP, LBL_TEMP_NANO,    &ui_temperaturenano },
+    { VP_METRIC_BATTERY,    LBL_BAT_NANO,     &ui_baterynano },
+    { VP_METRIC_BATTERY,    LBL_BAT_TRACK,    &ui_baterytrack },
+    { VP_METRIC_BATTERY,    LBL_MAX_BAT,      &ui_maxbaterytrack1 },
+    { VP_METRIC_MAP,        LBL_BOOST,        &ui_boosttrack },
+    { VP_METRIC_MAP,        LBL_MAX_BOOST,    &ui_maxbostttrack1 },
+    { VP_METRIC_FUEL_RAIL,  LBL_COMB,         &ui_combpressuretrack },
+    { VP_METRIC_FUEL_RAIL,  LBL_MAX_COMB,     &ui_maxcombttrack },
+    { VP_METRIC_IAT,        LBL_IAT,          &ui_iattrack },
+    { VP_METRIC_IAT,        LBL_MAX_IAT,      &ui_maxiattrack1 },
+    { VP_METRIC_OIL_TEMP,   LBL_OIL,          &ui_oiltrack },
+    { VP_METRIC_OIL_TEMP,   LBL_MAX_OIL,      &ui_maxoiltrack },
+};
+
+/* Grandeza sem leitura nesta sessao mostra "--" em vez de numero: o carro nao
+ * a publica (oleo no up! TSI) ou ela ainda nao chegou no rodizio. O maximo
+ * dela tambem. Roda depois do render_gauges, sobre o texto que ele escreveu. */
+static void blank_unseen(void)
+{
+    for (size_t i = 0; i < sizeof(LABEL_METRICS) / sizeof(LABEL_METRICS[0]); i++)
+        if (!SEEN(LABEL_METRICS[i].metric))
+            set_text(LABEL_METRICS[i].slot, *LABEL_METRICS[i].obj, "--");
+}
+
+/* Conta ao gateway o que a tela ativa mostra, para esses PIDs irem em todo pedido.
+ * Sai dos proprios rotulos: tela nova com gauge entra sem outra lista para manter. */
+static void report_screen_metrics(void)
+{
+    static lv_obj_t *reported = NULL;
+    lv_obj_t *scr = lv_screen_active();
+    if (scr == reported) return;
+    reported = scr;
+
+    uint16_t metrics = 0;
+    for (size_t i = 0; i < sizeof(LABEL_METRICS) / sizeof(LABEL_METRICS[0]); i++) {
+        lv_obj_t *lbl = *LABEL_METRICS[i].obj;
+        if (lbl && lv_obj_get_screen(lbl) == scr) metrics |= (uint16_t)(1u << LABEL_METRICS[i].metric);
+    }
+    if (scr == ui_etanol) metrics |= (uint16_t)(1u << VP_METRIC_ETHANOL);   /* a tela de etanol desenha sozinha */
+    elm327_set_screen_metrics(metrics);
+}
+
 /* Valores do quadro: leitura nova, interpolacao e texto dos rotulos. */
 static void update_gauges(void)
 {
@@ -286,16 +338,17 @@ static void update_gauges(void)
     if (vehicle.gauges.data_rev != last_rev) {
         last_rev = vehicle.gauges.data_rev;
 
-        smooth_set(&sm_lambda, g->lambda);
-        smooth_set(&sm_water, g->water_temp_c);
-        smooth_set(&sm_batt, g->battery_v);
-        smooth_set(&sm_boost, g->boost_bar);
-        smooth_set(&sm_comb, g->comb_pressure_bar);
-        smooth_set(&sm_iat, g->iat_c);
-        smooth_set(&sm_oil, g->oil_temp_c);
-        /* Etanol so depois da primeira leitura: o -1 de "sem leitura" nao
-         * pode virar o ponto de partida da rampa. */
-        if (g->ethanol_pct >= 0.0f) smooth_set(&sm_eth, g->ethanol_pct);
+        /* Cada grandeza so depois da primeira leitura dela (bit `seen`): o 0
+         * de "ainda nao veio" nao pode virar o ponto de partida da rampa — a
+         * admissao subia de 0 a 47 C no comeco da sessao, como se fosse dado. */
+        if (SEEN(VP_METRIC_LAMBDA))     smooth_set(&sm_lambda, g->lambda);
+        if (SEEN(VP_METRIC_WATER_TEMP)) smooth_set(&sm_water, g->water_temp_c);
+        if (SEEN(VP_METRIC_BATTERY))    smooth_set(&sm_batt, g->battery_v);
+        if (SEEN(VP_METRIC_MAP))        smooth_set(&sm_boost, g->boost_bar);
+        if (SEEN(VP_METRIC_FUEL_RAIL))  smooth_set(&sm_comb, g->comb_pressure_bar);
+        if (SEEN(VP_METRIC_IAT))        smooth_set(&sm_iat, g->iat_c);
+        if (SEEN(VP_METRIC_OIL_TEMP))   smooth_set(&sm_oil, g->oil_temp_c);
+        if (SEEN(VP_METRIC_ETHANOL))    smooth_set(&sm_eth, g->ethanol_pct);
 
         update_max_values(g->boost_bar, g->comb_pressure_bar, g->iat_c,
                           g->oil_temp_c, g->lambda, g->battery_v);
@@ -312,7 +365,9 @@ static void update_gauges(void)
     smooth_step(&sm_eth);
 
     render_gauges();
-    ui_etanol_render(sm_eth.primed ? sm_eth.shown : -1.0f, true);
+    blank_unseen();
+    /* -2: o carro nao publica etanol; -1: publica, mas ainda nao chegou */
+    ui_etanol_render(sm_eth.primed ? sm_eth.shown : AVAIL(VP_METRIC_ETHANOL) ? -1.0f : -2.0f, true);
 }
 
 /* Quadro garantido a cada ciclo. O LVGL so desenha o que foi invalidado, e
@@ -338,6 +393,7 @@ static void poll_cb(lv_event_t *e)
 {
     (void)e;
     now_ms = lv_tick_get();
+    report_screen_metrics();
     smooth_frame();
     update_gauges();
     hold_frame();

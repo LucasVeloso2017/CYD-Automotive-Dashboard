@@ -24,6 +24,9 @@
 #include "src/gateway/bt_gateway.h"
 #include "src/power/battery.h"
 #include "src/display/display.h"
+#include "src/display/touch_filter.h"
+#include "src/gateway/recon_store.h"
+#include "src/gateway/obd_recon.h"
 #if UI_ENABLE_WEB
 #include "src/net/link.h"
 #endif
@@ -34,19 +37,18 @@
 
 // Envio para o display por DMA, com dois buffers: enquanto o SPI manda um
 // pedaco da tela, o LVGL ja desenha o seguinte no outro buffer. Sem DMA as duas
-// coisas acontecem uma depois da outra -- e num slide, que redesenha a tela
-// inteira a cada quadro, so o SPI ja leva ~22 ms por quadro (153,6 kB a 55 MHz).
+// coisas acontecem uma depois da outra -- e numa troca de tela, que redesenha
+// tudo, so o SPI ja leva ~22 ms (153,6 kB a 55 MHz).
 // 0 volta ao envio bloqueante de antes, com um buffer so (use se o display
 // mostrar faixas ou pedacos trocados).
 #define LCD_USE_DMA       1
 
 // Periodo de atualizacao do display. O padrao do lv_conf.h e 33 ms (30 fps);
-// 16 ms deixa o slide chegar ao que o SPI aguenta. Fica aqui, e nao no
-// lv_conf.h, porque aquele arquivo e compartilhado por todos os sketches.
+// 16 ms deixa os numeros correrem a 60 fps. Fica aqui, e nao no lv_conf.h,
+// porque aquele arquivo e compartilhado por todos os sketches.
 #define LVGL_REFR_MS      16
 
 #define TOUCH_CS   33
-#define TOUCH_IRQ  36
 #define TOUCH_CLK  25
 #define TOUCH_MISO 39
 #define TOUCH_MOSI 32
@@ -61,10 +63,18 @@
 #define TOUCH_X_MAX  3800
 #define TOUCH_Y_MIN  200
 #define TOUCH_Y_MAX  3800
+// Leitura do toque: 10 ms em vez dos 33 do LVGL, para um toque rapido nao cair
+// entre duas leituras. O SPI do toque e separado do display e nao atrasa o desenho.
+#define TOUCH_READ_MS 10
 
 TFT_eSPI tft = TFT_eSPI();
 SPIClass touchSPI(VSPI);
-XPT2046_Touchscreen ts(TOUCH_CS, TOUCH_IRQ);
+// Sem o pino de IRQ (GPIO 36), de proposito. Com ele a biblioteca para de ler
+// quando a pressao cai abaixo de 75 e so volta na proxima borda de descida do
+// pino, que nao acontece com o dedo ainda encostado: o toque sumia ate soltar e
+// apertar de novo. Lendo sempre, a queda vira so uma leitura sem pressao, que o
+// touch_filter absorve.
+XPT2046_Touchscreen ts(TOUCH_CS);
 
 static uint8_t *draw_buf = NULL;
 static uint8_t *draw_buf2 = NULL;
@@ -149,25 +159,54 @@ static void disp_flush(lv_display_t *disp, const lv_area_t *area, uint8_t *px_ma
 
 static void touchpad_read(lv_indev_t *indev, lv_indev_data_t *data)
 {
-    static int16_t last_x = 0;
-    static int16_t last_y = 0;
+    (void)indev;
+    static touch_filter_t filter = {};
 
-    if (!ts.tirqTouched() || !ts.touched()) {
-        data->state = LV_INDEV_STATE_RELEASED;
-        data->point.x = last_x;
-        data->point.y = last_y;
-        return;
+    int16_t x = filter.x, y = filter.y;
+    const bool touched = ts.touched();
+    if (touched) {
+        TS_Point p = ts.getPoint();
+        x = (int16_t)constrain(map(p.x, TOUCH_X_MIN, TOUCH_X_MAX, 0, SCREEN_WIDTH - 1), 0, SCREEN_WIDTH - 1);
+        y = (int16_t)constrain(map(p.y, TOUCH_Y_MIN, TOUCH_Y_MAX, 0, SCREEN_HEIGHT - 1), 0, SCREEN_HEIGHT - 1);
     }
-
-    TS_Point p = ts.getPoint();
-    last_x = (int16_t)constrain(map(p.x, TOUCH_X_MIN, TOUCH_X_MAX, 0, SCREEN_WIDTH - 1), 0, SCREEN_WIDTH - 1);
-    last_y = (int16_t)constrain(map(p.y, TOUCH_Y_MIN, TOUCH_Y_MAX, 0, SCREEN_HEIGHT - 1), 0, SCREEN_HEIGHT - 1);
-    data->state = LV_INDEV_STATE_PRESSED;
-    data->point.x = last_x;
-    data->point.y = last_y;
+    const bool pressed = touch_filter_step(&filter, touched, x, y);
+    data->state = pressed ? LV_INDEV_STATE_PRESSED : LV_INDEV_STATE_RELEASED;
+    data->point.x = filter.x;
+    data->point.y = filter.y;
 }
 
 static uint32_t tick_get_cb(void) { return millis(); }
+
+// Console no Serial Monitor (115200, fim de linha "Nova linha"), para tirar do
+// CYD o reconhecimento feito no carro:
+//   recon          imprime todos os reconhecimentos salvos na flash
+//   recon apagar   apaga todos (a proxima conexao reconhece de novo)
+//   recon refazer  reconhece de novo agora, se conectado (ou na proxima conexao)
+static void serial_console_loop()
+{
+    static char line[32];
+    static uint8_t n = 0;
+    while (Serial.available() > 0) {
+        const char c = (char)Serial.read();
+        if (c != '\n' && c != '\r') {
+            if (n < sizeof(line) - 1) line[n++] = c;
+            continue;
+        }
+        if (n == 0) continue;
+        line[n] = '\0';
+        n = 0;
+        if (strcmp(line, "recon") == 0) {
+            recon_store_dump();
+        } else if (strcmp(line, "recon apagar") == 0) {
+            recon_store_clear();
+        } else if (strcmp(line, "recon refazer") == 0) {
+            obd_recon_request();
+            Serial.println("[RECON] Pedido registrado: roda com o ELM327 conectado");
+        } else {
+            Serial.println("Comandos: recon | recon apagar | recon refazer");
+        }
+    }
+}
 
 void setup()
 {
@@ -201,6 +240,7 @@ void setup()
     // e toque juntos; o PWM do backlight nasce aqui, ainda apagado.
     display_init();
 
+    recon_store_init();         // flash dos reconhecimentos de carro (LittleFS)
     bt_init();
     log_heap("apos bt_init");
     battery_init();
@@ -237,6 +277,7 @@ void setup()
     lv_indev_t *indev = lv_indev_create();
     lv_indev_set_type(indev, LV_INDEV_TYPE_POINTER);
     lv_indev_set_read_cb(indev, touchpad_read);
+    lv_timer_set_period(lv_indev_get_read_timer(indev), TOUCH_READ_MS);
 
     ui_init();
     log_heap("apos ui_init");
@@ -255,6 +296,7 @@ void setup()
 void loop()
 {
     lv_timer_handler();
+    serial_console_loop();
     bt_loop();
     battery_loop();
 #if UI_ENABLE_WEB

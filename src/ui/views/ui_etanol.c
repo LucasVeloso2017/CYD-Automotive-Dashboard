@@ -110,7 +110,7 @@ void ui_etanol_render(float pct, bool connected)
     if (!ui_etanol) return;
 
     /* Inteiro arredondado: a resolucao do PID e 0,4 %, casa decimal seria ruido. */
-    const int v = (connected && pct >= 0.0f) ? (int)(pct + 0.5f) : -1;
+    const int v = (connected && pct >= 0.0f) ? (int)(pct + 0.5f) : (pct <= -2.0f ? -3 : -1);
     if (v == drawn_pct && connected == drawn_connected) return;
     drawn_pct = v;
     drawn_connected = connected;
@@ -118,7 +118,9 @@ void ui_etanol_render(float pct, bool connected)
     if (v < 0) {
         lv_label_set_text(value_lbl, "--");
         lv_bar_set_value(bar, 0, LV_ANIM_OFF);
-        lv_label_set_text(class_lbl, connected ? "AGUARDANDO A DME" : "SEM CONEXAO");
+        lv_label_set_text(class_lbl, !connected   ? "SEM CONEXAO"
+                                    : pct <= -2.0f ? "CARRO NAO PUBLICA"
+                                    :                "AGUARDANDO A CENTRAL");
         lv_obj_set_style_text_color(class_lbl, lv_color_hex(ETH_COLOR_MUTED), LV_PART_MAIN | LV_STATE_DEFAULT);
         return;
     }

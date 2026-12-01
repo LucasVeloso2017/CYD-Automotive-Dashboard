@@ -1,5 +1,4 @@
 #include "../ui.h"
-#include "../ui_navigation.h"
 #include "../../gateway/bt_gateway.h"
 #include <string.h>
 
@@ -32,7 +31,6 @@ static void apply_item_style(lv_obj_t *item, bool connected)
 
 static void device_click_cb(lv_event_t *e)
 {
-    if (ui_navigation_swipe_consumed()) return;
     uint8_t idx = (uint8_t)(uintptr_t)lv_event_get_user_data(e);
     if (bt_state.connecting) return;
     bt_connect(idx);
@@ -62,15 +60,12 @@ static void rebuild_device_list(void)
         lv_obj_t *item = lv_button_create(list_container);
         lv_obj_set_width(item, lv_pct(100));
         lv_obj_set_height(item, BLELIST_ITEM_H);
-        lv_obj_add_flag(item, LV_OBJ_FLAG_EVENT_BUBBLE | LV_OBJ_FLAG_GESTURE_BUBBLE);
         apply_item_style(item, is_connected);
         lv_obj_add_event_cb(item, device_click_cb, LV_EVENT_CLICKED, (void *)(uintptr_t)i);
 
         lv_obj_t *lbl = lv_label_create(item);
         lv_label_set_long_mode(lbl, LV_LABEL_LONG_DOT);
         lv_obj_set_width(lbl, lv_pct(100));
-        lv_obj_add_flag(lbl, LV_OBJ_FLAG_EVENT_BUBBLE);
-        lv_obj_add_flag(lbl, LV_OBJ_FLAG_GESTURE_BUBBLE);
         lv_label_set_text_fmt(lbl, LV_SYMBOL_BLUETOOTH "  %s\n%s  %ddBm",
                               dev->name, dev->addr, dev->rssi);
         lv_obj_set_style_text_color(lbl, lv_color_hex(0xFFFFFF), LV_PART_MAIN | LV_STATE_DEFAULT);
@@ -95,7 +90,6 @@ void ui_blelist_refresh(void)
         last_connected = bt_state.connected;
         strncpy(last_connected_addr, bt_state.connected_addr, BT_ADDR_LEN - 1);
         last_connected_addr[BT_ADDR_LEN - 1] = '\0';
-        ui_navigation_refresh_blelist();
     }
 }
 
@@ -130,8 +124,6 @@ void ui_blelist_screen_init(void)
     lv_obj_set_flex_align(list_scroll, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_START);
     lv_obj_set_scrollbar_mode(list_scroll, LV_SCROLLBAR_MODE_AUTO);
     lv_obj_set_scroll_dir(list_scroll, LV_DIR_VER);
-    lv_obj_add_flag(list_scroll, LV_OBJ_FLAG_EVENT_BUBBLE);
-    lv_obj_add_flag(list_scroll, LV_OBJ_FLAG_GESTURE_BUBBLE);
 
     list_container = lv_obj_create(list_scroll);
     lv_obj_set_width(list_container, lv_pct(100));
@@ -143,16 +135,10 @@ void ui_blelist_screen_init(void)
     lv_obj_set_flex_flow(list_container, LV_FLEX_FLOW_COLUMN);
     lv_obj_set_flex_align(list_container, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_START);
     lv_obj_clear_flag(list_container, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_add_flag(list_container, LV_OBJ_FLAG_EVENT_BUBBLE);
-    lv_obj_add_flag(list_container, LV_OBJ_FLAG_GESTURE_BUBBLE);
-
-    ui_navigation_bind_pointer(list_scroll);
-    ui_navigation_bind_pointer(ui_blelist);
 
     last_count = 0xFF;
     last_connected_addr[0] = '\0';
-    bt_start_scan();
-    ui_blelist_refresh();
+    ui_blelist_refresh();                  /* a busca e da busca ativa (ui_autoconnect) */
 
     refresh_timer = lv_timer_create(refresh_timer_cb, 400, NULL);
 }

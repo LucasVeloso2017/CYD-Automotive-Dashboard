@@ -7,7 +7,8 @@ Gauges stay at `00` until an ELM327 adapter is connected. After connection, valu
 ## Features
 
 - Splash screen with fade-in animation (currently **out of the build**, see *Splash*)
-- Swipe navigation between views, sliding in 400 ms with ease-in-out, pushed to the display by DMA
+- One-tap navigation between views on the sides of the screen, instant and pushed to the display by DMA
+- Active search for the `OBDII` Bluetooth dongle at power-on, remembered in NVS, reconnecting by itself
 - **Nanomode** — lambda, coolant (water) temperature, battery voltage
 - **Trackmode** — boost, fuel rail pressure, IAT, oil temperature, lambda, battery, plus session max values (lambda has no max block: its peak is not a useful figure)
 - **BLE list** — scan and connect to Bluetooth Classic OBD2 adapters (ELM327)
@@ -144,9 +145,9 @@ car-dashboard-remastered/
     │   └── link_proto.h          # Wire protocol (identical copy in wemos-portal/src/)
     └── ui/
         ├── ui.c / ui.h           # UI init, UI_ENABLE_SPLASH, splash animation
-        ├── ui_navigation.*       # Swipe between screens, ease-in-out transitions
+        ├── ui_navigation.*       # Tap zones on the sides of the screen
         ├── ui_mock_data.*        # Gauge rendering, smoothing, max tracking, serial log
-        ├── ui_statusbar.*        # Bluetooth icon on lv_layer_top()
+        ├── ui_statusbar.*        # Bluetooth icon and search status on lv_layer_top()
         ├── views/
         │   ├── ui_splash.*       # out of the build while UI_ENABLE_SPLASH is 0
         │   ├── ui_nanomode.*
@@ -167,7 +168,7 @@ python3 preview/preview.py
 
 O preview decodifica os assets de `src/ui/assets/` e lê coordenadas, fontes e
 formatações direto dos `.c` das views — detalhes em [`preview/README.md`](preview/README.md).
-Ele respeita o `UI_ENABLE_SPLASH`, desliza entre as telas com a mesma curva do
+Ele respeita o `UI_ENABLE_SPLASH`, troca de tela pelas mesmas zonas de toque do
 firmware, e na tela DTC encena a leitura e o apagamento com dados de exemplo.
 
 O parser de DTC, o polling multi-PID, o perfil de veículo e o histórico da sessão têm teste no PC,
@@ -176,34 +177,80 @@ sem hardware:
 ```sh
 cd preview && make -f test_dtc.mk
 cd preview && make -f test_poll.mk         # respostas multi-PID do ELM327 e a escada de modos
-cd preview && make -f test_profile.mk
+cd preview && make -f test_recon.mk        # reconhecimento de carro novo (VIN, suporte por central, cada PID)
+cd preview && make -f test_profile.mk      # plano por tela, quadros da resposta, agendador
+cd preview && make -f test_bt.mk           # busca ativa: boot, dongle sem energia, queda, lista cheia
+cd preview && make -f test_touch.mk        # filtro do toque resistivo
 cd preview && make -f test_history.mk
 cd preview && make -f test_dns.mk          # ./dist/test_dns serve 5399  +  dig @127.0.0.1 -p 5399 x.y
 cd preview && make -f test_link.mk         # protocolo, e as duas copias de link_proto.h iguais
 cd preview && make -f test_wire.mk         # src/net/link.cpp real contra uma serial falsa
 ```
 
+## Reconhecimento de carro novo
+
+Na primeira conexao com um carro (VIN sem arquivo na flash), o CYD faz sozinho o
+levantamento que foi feito a mao no F20 (`docs/pids-f20.md`), pelo ELM327:
+VIN, calibracao e nome das centrais (modo 09), os bitmaps de suporte de cada
+central (`0100` a `01E0`, em broadcast com `ATH1`, para saber quem responde o
+que) e cada PID suportada lida uma vez, crua e decodificada. A tela mostra o
+progresso; leva de 5 a 15 s e so acontece uma vez por carro.
+
+O VIN tambem escolhe o perfil pelo fabricante (`vp_select_for_vin`): `98M`/`WBA`
+-> BMW, `9BW`/`WVW` -> VW TSI, outro -> generico.
+
+O resultado fica em `/recon/<VIN>.txt` (LittleFS, a particao de 1 MB do "Huge
+APP") e sai no serial com `[RECON]`. Para levar ao Mac, no Serial Monitor
+(115200, "Nova linha"):
+
+```
+recon            imprime todos os reconhecimentos salvos
+recon refazer    reconhece de novo (agora, se conectado)
+recon apagar     apaga todos
+```
+
+Copie a saida para um arquivo e gere o documento:
+
+```sh
+python3 preview/recon_report.py captura.txt     # grava docs/pids-<VIN>.md
+```
+
 ## Screens and navigation
 
 ```
-nanomode ↔ trackmode ↔ etanol ↔ blelist ↔ dtc ↔ (qr) ↔ config
-          ← swipe left / right →
+nanomode → trackmode → etanol → blelist → dtc → (qr) → config → back to nanomode
+              tap the right side: next · tap the left side: previous
 ```
 
 `qr` only exists with `UI_ENABLE_WEB 1` (off while the Wemos board is out).
 
 - **etanol** — ethanol percentage from PID `0x52`, with a 0–100 bar and the fuel class (GASOLINA / MISTURA / ETANOL).
-- **config** — backlight brightness (PWM on `TFT_BL`, 5–100 %) and a switch that turns panel and touch 180° together, for a CYD mounted upside down. Both apply immediately and are kept in NVS (`src/display/display.cpp`); brightness is written on slider release, not on every step. Dragging a slider never counts as a screen swipe.
+- **config** — backlight brightness (PWM on `TFT_BL`, 5–100 %) and a switch that turns panel and touch 180° together, for a CYD mounted upside down. Both apply immediately and are kept in NVS (`src/display/display.cpp`); brightness is written on slider release, not on every step. Dragging a slider never changes screen.
 
-Swipe is detected from press/release delta (resistive touch friendly). Horizontal drag of about **45 px** or more changes screen. Screens slide in **400 ms with ease-in-out** (cubic-bezier 0.42, 0, 0.58, 1): `lv_screen_load_anim` only animates linearly and has no easing parameter, so `nav_goto()` sets the path on both running animations right after starting them (`lv_anim_get` + `lv_anim_set_path_cb`). Ease-in-out replaced ease-out because ease-out starts at full speed on the very first frame — exactly when the display is still busy sending that frame — and the initial jump was what read as a jolt.
+### Touch and navigation
 
-What makes a slide smooth here is frame rate, and three things were taking it away:
+A swipe asks a resistive panel for firm pressure along the whole drag. Pressure wavers, the touch "lifts" halfway, and the distance never reaches the threshold, so swipe is gone. One tap changes screen, it counts the moment the finger lands, and the screen changes with no animation.
 
-- **Screen creation in the middle of the gesture.** For a while screens were built on demand (to make room for Wi-Fi on the CYD) — trackmode alone has dozens of objects to create at the instant of the swipe. All screens are created at boot again; a slide only draws.
-- **Backgrounds in I4.** Indexed backgrounds saved 345 KB of flash but cost a palette lookup and an ARGB8888 conversion per line per frame. Measured on the host with the project's LVGL and real slides, RGB565 backgrounds render each slide frame ~26 % faster (0.051 vs 0.069 ms on the host; the ratio is what carries over). With the Wi-Fi gone, flash has room again, so they are **RGB565** (opaque: a straight line copy, never blended). Not ARGB8888, which would blend them pixel by pixel on every frame.
-- **Rendering and sending one after the other.** A slide redraws the whole screen every frame, and at 55 MHz the SPI alone takes ~22 ms for 153.6 KB. The display now uses **DMA with two 16-line buffers** (`LCD_USE_DMA` in the `.ino`): `pushPixelsDMA` returns at once and LVGL draws the next band into the other buffer while the SPI sends this one. `tft.dmaWait()` runs before `setAddrWindow`, since changing the address window mid-transfer would corrupt the screen; `tft.startWrite()` keeps the display's chip select low for good (touch is on the other SPI host). The refresh period is 16 ms instead of LVGL's default 33, set on the display's refresh timer in the `.ino` rather than in the shared `lv_conf.h`. If the panel ever shows bands or misplaced blocks, `LCD_USE_DMA 0` brings back the blocking single-buffer path.
+- **Gauge screens** (nanomode, trackmode, etanol) have nothing else to touch, so the whole screen is the button: left half goes back, right half goes forward. It can be hit without looking.
+- **Screens with controls** (blelist, dtc, config) use a strip on each side, `NAV_EDGE_W` = 36 px wide, stopping above the DTC buttons (`NAV_EDGE_H`). The bezel guides the finger.
+- The zones live on `lv_layer_top()`, above every screen. Modal layers created later (clear-DTC confirmation, car recognition) sit above them and block navigation until answered.
 
-On the host, three full laps through the screens end with exactly the same memory in use, and an AddressSanitizer build reports nothing, including fast swipes that land mid-animation.
+Two causes of lost touches were fixed underneath:
+
+- **No IRQ pin.** With `tirqPin` set, `XPT2046_Touchscreen::update()` stops reading once pressure drops below 75 and only resumes on the next falling edge, which does not happen while the finger is still down. The touch vanished until the finger lifted and pressed again. The panel is now polled every `TOUCH_READ_MS` = 10 ms (LVGL's default is 33, long enough to miss a quick tap); its SPI bus is separate from the display's.
+- **`touch_filter`** (`src/display/`). A touch starts after 2 consecutive readings with pressure, using the settled coordinate (the first sample can land far from the finger, and would hit a side zone), and ends after 3 without, so a pressure dip no longer reads as a release.
+
+The display still uses **DMA with two 16-line buffers** (`LCD_USE_DMA` in the `.ino`): `pushPixelsDMA` returns at once and LVGL draws the next band into the other buffer while the SPI sends this one. `tft.dmaWait()` runs before `setAddrWindow`, since changing the address window mid-transfer would corrupt the screen; `tft.startWrite()` keeps the display's chip select low for good (touch is on the other SPI host). The refresh period is 16 ms instead of LVGL's default 33, set on the display's refresh timer in the `.ino` rather than in the shared `lv_conf.h`. If the panel ever shows bands or misplaced blocks, `LCD_USE_DMA 0` brings back the blocking single-buffer path. Backgrounds are **RGB565** (opaque: a straight line copy, never blended).
+
+### Bluetooth search
+
+At power-on, and whenever there is no connection, `bt_gateway` alternates with no time limit: connect straight to the last address, then a 12.8 s search by name, then again. The CYD powers up with the car and the dongle may get power later, and a link can drop on the road. The status bar shows `Buscando`, `Conectando`, `Iniciando` or `Sem resposta`, and only the icon once everything is up; the screen stays usable during the search.
+
+The target name and the last address are kept in NVS. With nothing saved it looks for `OBDII`, accepting spellings such as `OBD-II`, `OBD II`, `OBD2` and suffixes like `OBDII_A1B2` (`bt_match.c`). Connecting to another device from **blelist** makes it the new target. A device that shows up without a name in the search (`Device N`) cannot be matched by name: tap it once and its address is what gets remembered.
+
+A Bluetooth link does not mean the car is answering. If the ELM327 init fails (ignition just turned on, ECU waking up, engine cranking), the status bar shows `Sem resposta` and the init retries by itself, from every 2 s up to every 30 s, so a parked car's bus can still go to sleep. A session that was working and goes 5 s without a reading starts over. A poll mode that has proven itself (10 good replies in a row) does not step down on silence: only the first replies in a mode count as evidence against it.
+
+The firmware never uses `SerialBT.connect(name)`. When it fails, the library keeps the name and refuses every later `discoverAsync` until a connect by address, so one failure at boot used to stop the search for good, on top of holding the connect task for up to 32 s.
 
 On **blelist**, tap a device to connect. The active connection is highlighted in green.
 
@@ -227,7 +274,7 @@ The **dtc** screen reads, lists and clears diagnostic trouble codes. The ELM327 
 ### Phone access
 
 > **Out of the build.** `#define UI_ENABLE_WEB 0` in `src/ui/ui.h` takes the **qr** screen out of the
-> swipe and the binary and leaves the serial link to the Wemos uninitialised; the code and the
+> navigation and the binary and leaves the serial link to the Wemos uninitialised; the code and the
 > `wemos-portal/` sketch stay in the tree. Set it to `1` (or build with `-DUI_ENABLE_WEB=1`) to bring
 > it back — both variants compile. The preview honours the flag.
 
@@ -319,12 +366,11 @@ PID discovery.
 
 ### Poll cadence
 
-The adapter answers one PID per exchange, so every gauge in a round costs the
-others. They do not all deserve the same rate: `vp_metric_period()` gives boost
-and fuel rail **every** round, battery and IAT every **4th**, coolant and oil
-every **8th**. With the full six-metric plan a typical round drops from six
-questions to two plus the lambda slot, so the two gauges that follow the throttle
-roughly double their refresh rate. Lambda keeps its own slot every round.
+What limits the refresh rate is the number of exchanges on the serial link, not the number of PIDs: measured on the F20 over ENET, 1 or 6 PIDs in one request both take ~30 ms at the DME. So:
+
+- **What is on screen goes in every request.** The UI tells the gateway which metrics the active screen shows (`elm327_set_screen_metrics`, derived from the labels themselves), and `vp_split_for_screen` puts those PIDs in every request, lambda first. The rest shares the remaining slots in rotation, so trackmode's session maxima keep updating from other screens. Multi-PID keeps one slot free for that rotation.
+- **The response count matches the response.** The ELM327 counts lines, and each frame of a multi-frame reply is a line, so the digit at the end of a request is the number of CAN frames that request returns (`vp_response_frames`). Asking for `1` on a 3-frame reply cut it at the first frame, and the firmware then gave up on the count for the session, waiting out the adapter's timeout on every request from then on.
+- **Only the DME answers.** The gateway tries the physical header (`ATSH7E0`), then broadcast with a receive filter (`ATCRA7E8`), and only then broadcast from every ECU. The transmission also publishes coolant and voltage, and with headers off (`ATH0`) nothing tells the replies apart: the last one would end up on the gauge. DTC reads and car recognition drop the filter, since they need every ECU.
 
 The polling task runs at FreeRTOS priority **2**, above the Arduino `loopTask`
 (priority 1) that carries LVGL and, with the portal up, the HTTP serving. It
@@ -336,8 +382,8 @@ costs no CPU — it just stops waiting behind the UI to make the next exchange.
 A few readings per second written straight to the labels makes the panel step
 from value to value and look stuck, even though it is showing everything the car
 has to give. `ui_mock_data.c` eases each displayed value toward the last reading
-on the 16 ms tick (`SMOOTH_ALPHA`, time constant ≈130 ms): same information, continuous
-reading. The first sample of a session snaps instead of ramping, so a hot engine
+on the 16 ms tick (`SMOOTH_ALPHA`, time constant ≈47 ms, 95 % of the way in ≈140 ms):
+same information, continuous reading. The first sample of a session snaps instead of ramping, so a hot engine
 does not spend seconds climbing from zero. Session maxima are **not** smoothed —
 a peak is a moment that happened, not a quantity that varies. Because rendering
 now runs at 60 Hz rather than only on new data, each label caches its last string
@@ -398,16 +444,16 @@ Gauge logs print about once per second while a session is active.
 ## Usage
 
 1. Flash the sketch with the settings above.
-2. Swipe to **blelist**.
-3. Wait for devices (scan starts when the screen is created, at boot).
-4. Tap your ELM327 adapter.
-5. Wait for `[ELM327] Ready` on serial (a few seconds).
-6. Swipe to nanomode / trackmode — gauges update from live OBD2 data.
+2. Power it up with the dongle in the car: it finds `OBDII` and connects by itself, and does the same at every restart.
+3. Wait for the status text to clear (`[ELM327] Ready` on serial, a few seconds).
+4. Tap the sides of the screen to change view; gauges update from live OBD2 data.
+
+To use a dongle with another name, connect to it once from **blelist**.
 
 Without a connection, all gauges show `00`. Max values reset when the Bluetooth session ends.
 
 The phone page is out of the build (`UI_ENABLE_WEB 0` in `src/ui/ui.h`). With it set to `1` and the
-Wemos wired and flashed, swipe to **qr**, point the camera at the code, and the page opens.
+Wemos wired and flashed, go to **qr**, point the camera at the code, and the page opens.
 
 ## Notes and limitations
 

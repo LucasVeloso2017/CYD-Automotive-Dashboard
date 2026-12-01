@@ -7,7 +7,7 @@ extern "C" {
 
 /* Acesso pelo celular: QR code com a rede WiFi do Wemos D1 mini, que serve a
  * pagina com o resumo dos gauges, o grafico do historico e o apagamento de DTC.
- * Vem depois da tela de codigos de falha no swipe.
+ * Vem depois da tela de codigos de falha na navegacao.
  *
  * O CYD nao tem WiFi ligado: a rede, a senha e quantos celulares estao
  * conectados chegam pelo fio, no anuncio periodico do Wemos (ver net/link.h).

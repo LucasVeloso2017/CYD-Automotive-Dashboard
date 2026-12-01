@@ -56,7 +56,6 @@ code{font-family:"Chakra Petch",ui-monospace,monospace}
    CSS ease-in-out = cubic-bezier(.42,0,.58,1), a mesma curva do lv_anim_path_ease_in_out */
 .view{position:absolute;inset:0;visibility:hidden;pointer-events:none}
 .view.on{visibility:visible;pointer-events:auto}
-.view.anim{visibility:visible;transition:transform var(--tms,400ms) cubic-bezier(.42,0,.58,1)}
 .view img.bg{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);image-rendering:pixelated}
 @keyframes splashFade{from{opacity:0}to{opacity:1}}
 #view-splash.on img.bg{animation:splashFade 2s ease-in-out .1s both}
@@ -77,8 +76,12 @@ code{font-family:"Chakra Petch",ui-monospace,monospace}
 .dtc-box{width:290px;border:1px solid;padding:10px;box-sizing:border-box;display:flex;flex-direction:column;gap:8px}
 /* barra de status: espelha ui_statusbar.c (lv_layer_top, canto superior direito) */
 .sbar{position:absolute;display:none;align-items:center;z-index:5;pointer-events:none;line-height:1}
-.sbar.on.conn{display:flex}
+.sbar.on{display:flex;gap:4px;white-space:nowrap}
+.sbar.conn .sbtxt{display:none}
 .sbar svg{display:block}
+/* setas de navegacao: espelha make_zone() em ui_navigation.c */
+.navarrow{position:absolute;z-index:5;pointer-events:none;color:#fff;font-size:16px;line-height:1;display:none}
+.navarrow.on{display:block}
 .maxrow{position:absolute;left:50%;top:50%;display:flex;justify-content:space-evenly;
   align-items:center;line-height:1}
 .maxrow span{font-variant-numeric:tabular-nums}
@@ -129,7 +132,7 @@ footer{margin-top:36px;padding-top:16px;border-top:1px solid var(--line);font-si
   <h1>Car Dashboard Remastered</h1>
   <p>Preview 2× gerado a partir dos fontes: fundos decodificados de <code>src/ui/assets/ui_img_*.c</code>,
      coordenadas lidas de <code>src/ui/views/*.c</code> e formatação dos gauges de <code>ui_mock_data.c</code>.
-     Arraste na tela para dar swipe, como no touch resistivo.</p>
+     Toque nas laterais para trocar de tela, como no touch resistivo.</p>
 </header>
 
 <div class="stage">
@@ -142,9 +145,9 @@ footer{margin-top:36px;padding-top:16px;border-top:1px solid var(--line);font-si
       <div class="usb"></div>
     </div>
     <div class="nav">
-      <button type="button" id="prev">← swipe</button>
+      <button type="button" id="prev">← anterior</button>
       <div class="dots" id="dots"></div>
-      <button type="button" id="next">swipe →</button>
+      <button type="button" id="next">próxima →</button>
     </div>
   </div>
 
@@ -356,7 +359,7 @@ dtcClear.addEventListener("click",()=>{ if(!dtcClear.classList.contains("off")) 
 dtcNo.addEventListener("click",()=>dtcModal.classList.remove("on"));
 dtcYes.addEventListener("click",()=>{ dtcModal.classList.remove("on");
   dtcRun("clearing",()=>{ dtcSnap={...dtcSnap, mil:false, stored:[], pending:[], ff:null, age_s:0}; dtcBanner="Codigos apagados."; }); });
-/* o toque na tela DTC nao deve virar swipe quando e num botao ou no modal */
+/* o toque num botao da tela DTC ou no modal nao troca de tela */
 for(const b of [dtcRead,dtcClear,dtcModal]) b.addEventListener("pointerdown",e=>e.stopPropagation());
 
 /* ---------- tela de etanol (espelha ui_etanol.c) ---------- */
@@ -427,15 +430,16 @@ cfgAbs(cfgV,{left:"0",width:"320px",textAlign:"center",top:CF.footer_y+"px",font
 
 /* ---------- barra de status (espelha ui_statusbar.c) ---------- */
 const SB=D.layout.statusbar;
-/* so o icone de Bluetooth, visivel com o ELM327 conectado (classe .conn) */
+/* icone de Bluetooth; sem conexao (sem a classe .conn), com o que a busca ativa esta fazendo */
 const sbar=el("div","sbar",Object.assign({top:SB.margin_y+"px"},
   SB.align==="right"?{right:SB.margin_x+"px"}:SB.align==="left"?{left:SB.margin_x+"px"}:{left:"50%",transform:"translateX(-50%)"}));
-sbar.innerHTML=`<svg width="${SB.font*0.6}" height="${SB.font}" viewBox="0 0 10 16" fill="none" stroke="${SB.color_bt}" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round"><path d="M1 4.5l8 7-4 3.5V1l4 3.5-8 7"/></svg>`;
+sbar.innerHTML=`<span class="sbtxt" style="font-size:${SB.font}px;color:${SB.color_wait}">${SB.search_text}</span><svg width="${SB.font*0.6}" height="${SB.font}" viewBox="0 0 10 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round"><path d="M1 4.5l8 7-4 3.5V1l4 3.5-8 7"/></svg>`;
 lcd.appendChild(sbar);
 
 /* ---------- dados ---------- */
 function setConnected(connected){
   sbar.classList.toggle("conn",connected);
+  sbar.style.color=connected?SB.color_bt:SB.color_wait;
   for(const [id, b] of Object.entries(D.layout.mock.binds)){
     const e=bound[id];
     if(!e) continue;
@@ -484,54 +488,52 @@ const dots=[...dotsBox.children];
 const prev=document.getElementById("prev"), next=document.getElementById("next");
 const last=ORDER.length-1;
 let idx=0, splashTimer=null;
+const ARROW_Y=Math.floor(D.layout.nav.edge_h/2)-8;
+const arrows=[["left","‹"],["right","›"]].map(([side,ch])=>{
+  const a=el("div","navarrow",{top:ARROW_Y+"px",[side]:D.layout.nav.arrow_margin+"px",opacity:D.layout.nav.arrow_opa/100},ch);
+  lcd.appendChild(a);
+  return a;
+});
 
+/* a troca e imediata, como no firmware (lv_screen_load, sem animacao) */
 function show(i){
-  const from=idx; idx=i;
-  const oldV=views[ORDER[from]], newV=views[ORDER[i]], T=D.layout.nav.transition_ms;
-  if(from!==i && from>=FIRST && i>=FIRST){
-    /* desliza as duas telas, como MOVE_LEFT (avancar) / MOVE_RIGHT (voltar) */
-    const dir = i>from ? 1 : -1;
-    lcd.style.setProperty("--tms", T+"ms");
-    for(const v of [newV,oldV]) v.classList.remove("anim");
-    newV.style.transform=`translateX(${dir*320}px)`; oldV.style.transform="translateX(0)";
-    newV.classList.add("on");
-    void newV.offsetWidth;                      /* aplica a posicao inicial antes de animar */
-    for(const v of [newV,oldV]) v.classList.add("anim");
-    newV.style.transform="translateX(0)"; oldV.style.transform=`translateX(${-dir*320}px)`;
-    setTimeout(()=>{
-      if(views[ORDER[idx]]!==oldV) oldV.classList.remove("on");   /* nao esconde se o usuario ja voltou */
-      for(const v of [newV,oldV]){ v.classList.remove("anim"); if(views[ORDER[idx]]!==v) v.style.transform=""; }
-    }, T+30);
-  } else {
-    ORDER.forEach((key,n)=>views[key].classList.toggle("on",n===i));
-  }
+  idx=i;
+  ORDER.forEach((key,n)=>views[key].classList.toggle("on",n===i));
   sbar.classList.toggle("on", i>=FIRST);
 
   btns.forEach((b,n)=>b.setAttribute("aria-current",String(n===i)));
   dots.forEach((d,n)=>d.classList.toggle("on",n===i-FIRST));
-  prev.disabled = i<=FIRST;
-  next.disabled = i<FIRST || i>=last;
+  for(const a of arrows) a.classList.toggle("on", i>=FIRST);
+  prev.disabled = next.disabled = i<FIRST;
   if(i>=FIRST && splashTimer){ clearTimeout(splashTimer); splashTimer=null; }
 }
-prev.addEventListener("click",()=>show(Math.max(FIRST,idx-1)));
-next.addEventListener("click",()=>show(Math.min(last,idx+1)));
+/* da a volta, como nav_goto: da ultima tela, avancar leva para a primeira */
+function step(dir){
+  if(idx<FIRST) return;
+  const n=last-FIRST+1;
+  show(FIRST+((idx-FIRST+dir+n)%n));
+}
+prev.addEventListener("click",()=>step(-1));
+next.addEventListener("click",()=>step(1));
 addEventListener("keydown",e=>{
-  if(e.key==="ArrowLeft" && idx>FIRST) show(idx-1);
-  if(e.key==="ArrowRight" && idx>=FIRST && idx<last) show(idx+1);
+  if(e.key==="ArrowLeft") step(-1);
+  if(e.key==="ArrowRight") step(1);
 });
 
-/* swipe com o mesmo limiar de SWIPE_MIN_PX, em pixels da tela do CYD */
+/* zonas de toque de ui_navigation.c, em pixels da tela do CYD: vale ao encostar */
 const screen=document.getElementById("screen");
-const scale=()=>screen.getBoundingClientRect().width/320;
-let startX=null;
-screen.addEventListener("pointerdown",e=>{startX=e.clientX});
-screen.addEventListener("pointerup",e=>{
-  if(startX===null||idx<FIRST){ startX=null; return; }
-  const dx=(e.clientX-startX)/scale(); startX=null;
-  if(dx <= -D.layout.nav.swipe_px && idx<last) show(idx+1);
-  else if(dx >= D.layout.nav.swipe_px && idx>FIRST) show(idx-1);
+const NAV=D.layout.nav;
+const GAUGE_KEYS=NAV.gauge_screens.map(s=>({ui_nanomode:"nano", ui_trackmode:"track", ui_etanol:"eth"}[s]));
+screen.addEventListener("pointerdown",e=>{
+  if(idx<FIRST) return;
+  const r=screen.getBoundingClientRect(), k=r.width/320;
+  const x=(e.clientX-r.left)/k, y=(e.clientY-r.top)/k;
+  const wide=GAUGE_KEYS.includes(ORDER[idx]);
+  const w=wide?NAV.half_w:NAV.edge_w, h=wide?NAV.full_h:NAV.edge_h;
+  if(y>=h) return;
+  if(x<w) step(-1);
+  else if(x>=320-w) step(1);
 });
-screen.addEventListener("pointercancel",()=>{startX=null});
 
 document.getElementById("conn").addEventListener("change",e=>setConnected(e.target.checked));
 document.getElementById("pixels").addEventListener("change",e=>{
@@ -539,7 +541,7 @@ document.getElementById("pixels").addEventListener("change",e=>{
 });
 document.getElementById("navHint").innerHTML =
   (D.layout.splash ? "Splash sai depois de "+(D.layout.nav.splash_ms/1000).toFixed(1).replace(".",",")+" s. " : "Splash fora do build (UI_ENABLE_SPLASH 0). ")+
-  "Swipe de "+D.layout.nav.swipe_px+" px troca de tela (<span class=\"kbd\">←</span> <span class=\"kbd\">→</span> também).";
+  "Toque na metade esquerda ou direita das telas de gauges, ou na faixa de "+D.layout.nav.edge_w+" px das outras (<span class=\"kbd\">←</span> <span class=\"kbd\">→</span> também).";
 document.getElementById("foot").textContent =
   "Gerado em "+D.meta.generated+" a partir de "+D.meta.source+". Recarregue a página depois de mexer nos fontes: o build roda de novo a cada request.";
 

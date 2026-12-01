@@ -1,5 +1,4 @@
 #include "../ui.h"
-#include "../ui_navigation.h"
 #include "../../gateway/bt_gateway.h"
 #include "../../gateway/elm327_gateway.h"
 #include "../../gateway/dtc_describe.h"
@@ -225,9 +224,6 @@ static void rebuild_list(bool link, dtc_op_t op, const dtc_snapshot_t *s)
             for (uint8_t i = 0; i < s->n_permanent; i++) code_card(s->permanent[i], "PERMANENTE", DTC_COLOR_PERMANENT);
         }
     }
-
-    /* filhos novos precisam repassar press/release, senao o swipe morre neles */
-    ui_navigation_apply_bubble(ui_dtc);
 }
 
 /* ---------- linha de estado ---------- */
@@ -300,7 +296,7 @@ static void timer_cb(lv_timer_t *t)
 
 /* Abrir a tela so desenha o que ja existe: a leitura de DTC acontece apenas
  * quando o usuario toca em Ler. Cada leitura tira o polling dos gauges do ar
- * por ~2 s, e passar pela tela no swipe nao e pedir isso. */
+ * por ~2 s, e passar pela tela navegando nao e pedir isso. */
 static void screen_loaded_cb(lv_event_t *e)
 {
     (void)e;
@@ -310,7 +306,6 @@ static void screen_loaded_cb(lv_event_t *e)
 static void read_click_cb(lv_event_t *e)
 {
     (void)e;
-    if (ui_navigation_swipe_consumed()) return;
     show_clear_banner = false;
     elm327_request_dtc_read();
     refresh(false);
@@ -333,10 +328,10 @@ static void confirm_click_cb(lv_event_t *e)
 static void clear_click_cb(lv_event_t *e)
 {
     (void)e;
-    if (ui_navigation_swipe_consumed() || mbox) return;
+    if (mbox) return;
 
     /* modal: com parent NULL o LVGL cria um fundo na lv_layer_top que bloqueia
-     * o toque (e o swipe) ate uma escolha */
+     * o toque (e a navegacao) ate uma escolha */
     mbox = lv_msgbox_create(NULL);
     lv_obj_set_width(mbox, 290);
     lv_obj_set_style_bg_color(mbox, lv_color_hex(DTC_COLOR_CARD), LV_PART_MAIN | LV_STATE_DEFAULT);
@@ -374,7 +369,6 @@ static lv_obj_t *button(const char *label, uint32_t color, int32_t x, int32_t w,
     lv_obj_set_pos(b, x, DTC_BTN_Y);
     lv_obj_set_size(b, w, DTC_BTN_H);
     style_button(b, color);
-    lv_obj_add_flag(b, LV_OBJ_FLAG_EVENT_BUBBLE | LV_OBJ_FLAG_GESTURE_BUBBLE);
     lv_obj_add_event_cb(b, cb, LV_EVENT_CLICKED, NULL);
     lv_obj_t *l = lv_label_create(b);
     lv_label_set_text(l, label);
@@ -398,7 +392,7 @@ void ui_dtc_screen_init(void)
     lv_obj_set_width(status_lbl, 320 - 2 * DTC_PAD_X);
     lv_label_set_long_mode(status_lbl, LV_LABEL_LONG_DOT);
 
-    /* lista rolavel na vertical; o horizontal fica para o swipe entre telas */
+    /* lista rolavel na vertical */
     list = lv_obj_create(ui_dtc);
     lv_obj_set_pos(list, DTC_PAD_X, DTC_LIST_Y);
     lv_obj_set_size(list, 320 - 2 * DTC_PAD_X, DTC_LIST_H);
@@ -410,14 +404,10 @@ void ui_dtc_screen_init(void)
     lv_obj_set_flex_align(list, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
     lv_obj_set_scroll_dir(list, LV_DIR_VER);
     lv_obj_set_scrollbar_mode(list, LV_SCROLLBAR_MODE_AUTO);
-    lv_obj_add_flag(list, LV_OBJ_FLAG_EVENT_BUBBLE | LV_OBJ_FLAG_GESTURE_BUBBLE);
 
     int32_t bw = (320 - 2 * DTC_PAD_X - DTC_BTN_GAP) / 2;
     btn_read  = button("Ler",    DTC_COLOR_BTN_READ,  DTC_PAD_X, bw, read_click_cb);
     btn_clear = button("Apagar", DTC_COLOR_BTN_CLEAR, DTC_PAD_X + bw + DTC_BTN_GAP, bw, clear_click_cb);
-
-    ui_navigation_bind_pointer(list);
-    ui_navigation_bind_pointer(ui_dtc);
 
     drawn = false;
     refresh(true);

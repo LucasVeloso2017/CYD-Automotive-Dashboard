@@ -117,6 +117,73 @@ int main(void)
           !vp_metric_fast(VP_METRIC_ETHANOL) && !vp_metric_fast(VP_METRIC_BARO),
           "grandezas lentas nao podem ocupar todo pedido");
 
+    printf("== vp_response_frames: quadros CAN da resposta ==\n");
+    {
+        const uint8_t lambda[] = { 0x34 };                      /* 41 34 ABCD: 6 bytes */
+        CHECK(vp_response_frames(lambda, 1) == 1, "lambda sozinha cabe num quadro");
+        const uint8_t seven[] = { 0x34, 0x0B };                 /* 41 34 ABCD 0B A: 8 bytes */
+        CHECK(vp_response_frames(seven, 2) == 2, "8 bytes: primeiro quadro + um");
+        const uint8_t exact[] = { 0x0B, 0x23, 0x05 };           /* 41 0B A 23 AB 05 A: 8 bytes */
+        CHECK(vp_response_frames(exact, 3) == 2, "8 bytes de novo");
+        const uint8_t f20[] = { 0x0B, 0x23, 0x34, 0x0F, 0x42, 0x05 };   /* 18 bytes, o pedido da captura */
+        CHECK(vp_response_frames(f20, 6) == 3, "18 bytes: tres quadros, como o ELM327 devolveu no F20");
+        const uint8_t full[] = { 0x34, 0x0B, 0x23, 0x42, 0x0F, 0x5C };  /* 1+5+2+3+3+2+2 = 18 */
+        CHECK(vp_response_frames(full, 6) == 3, "trackmode: tres quadros");
+        /* a fronteira: 6 no primeiro quadro + 7 no segundo = 13 bytes */
+        const uint8_t b13[] = { 0x34, 0x23, 0x0B, 0x0F };       /* 1+5+3+2+2 = 13 */
+        CHECK(vp_response_frames(b13, 4) == 2, "13 bytes ainda cabem em dois quadros");
+        const uint8_t b14[] = { 0x34, 0x23, 0x42, 0x0B };       /* 1+5+3+3+2 = 14 */
+        CHECK(vp_response_frames(b14, 4) == 3, "14 bytes pedem o terceiro");
+        const uint8_t unknown[] = { 0x0B, 0x99 };
+        CHECK(vp_response_frames(unknown, 2) == 0, "PID de tamanho desconhecido: nao da para contar");
+        CHECK(vp_response_frames(NULL, 0) == 0, "pedido vazio");
+    }
+
+    printf("== vp_split_for_screen: a tela vai em todo pedido ==\n");
+    {
+        const uint8_t pids[] = { 0x05, 0x42, 0x0B, 0x23, 0x0F, 0x5C, 0x34, 0x52, 0x33 };
+        const vp_metric_t mets[] = {
+            VP_METRIC_WATER_TEMP, VP_METRIC_BATTERY, VP_METRIC_MAP, VP_METRIC_FUEL_RAIL, VP_METRIC_IAT,
+            VP_METRIC_OIL_TEMP, VP_METRIC_LAMBDA, VP_METRIC_ETHANOL, VP_METRIC_BARO,
+        };
+        uint8_t fast[9], slow[9], nf = 0, ns = 0;
+
+        const uint16_t nano = (1u << VP_METRIC_LAMBDA) | (1u << VP_METRIC_WATER_TEMP) | (1u << VP_METRIC_BATTERY);
+        vp_split_for_screen(pids, mets, 9, nano, 5, fast, &nf, slow, &ns);
+        CHECK(nf == 3 && fast[0] == 0x34 && fast[1] == 0x05 && fast[2] == 0x42,
+              "nanomode: lambda, agua e tensao, com a lambda na frente (%u: %02X %02X %02X)",
+              (unsigned)nf, fast[0], fast[1], fast[2]);
+        CHECK(ns == 6, "o resto segue em rodizio, veio %u", (unsigned)ns);
+
+        const uint16_t track = (1u << VP_METRIC_MAP) | (1u << VP_METRIC_FUEL_RAIL) | (1u << VP_METRIC_IAT) |
+                               (1u << VP_METRIC_OIL_TEMP) | (1u << VP_METRIC_LAMBDA) | (1u << VP_METRIC_BATTERY);
+        vp_split_for_screen(pids, mets, 9, track, 5, fast, &nf, slow, &ns);
+        CHECK(nf == 5 && fast[0] == 0x34 && fast[1] == 0x0B && fast[2] == 0x23,
+              "trackmode: lambda e o que segue o pe primeiro");
+        CHECK(ns == 4 && slow[0] == 0x5C, "o que passa do teto e o proximo do rodizio, veio %02X", slow[0]);
+
+        vp_split_for_screen(pids, mets, 9, 1u << VP_METRIC_ETHANOL, 5, fast, &nf, slow, &ns);
+        CHECK(nf == 1 && fast[0] == 0x52 && ns == 8, "etanol: so ele em todo pedido");
+
+        vp_split_for_screen(pids, mets, 9, 0, 5, fast, &nf, slow, &ns);
+        CHECK(nf == 0 && ns == 9, "sem gauge na tela: tudo em rodizio, nada para de ser lido");
+
+        /* Todo pedido leva a tela e sobra slot: nenhum PID fica de fora. */
+        vp_split_for_screen(pids, mets, 9, track, 5, fast, &nf, slow, &ns);
+        vp_sched_t st = {};
+        uint8_t out[6], times[256] = {};
+        const int ROUNDS = 40;
+        for (int i = 0; i < ROUNDS; i++) {
+            const uint8_t k = vp_next_request(fast, nf, slow, ns, 6, &st, out);
+            CHECK(k == 6, "6 PIDs por pedido, veio %u", (unsigned)k);
+            for (uint8_t j = 0; j < k; j++) times[out[j]]++;
+        }
+        CHECK(times[0x0B] == ROUNDS && times[0x23] == ROUNDS && times[0x34] == ROUNDS &&
+              times[0x42] == ROUNDS && times[0x0F] == ROUNDS, "as 5 rapidas em todos os pedidos");
+        CHECK(times[0x5C] == ROUNDS / 4 && times[0x33] > 0 && times[0x52] > 0 && times[0x05] > 0,
+              "oleo e o resto giram no ultimo slot (oleo %u)", (unsigned)times[0x5C]);
+    }
+
     printf("== vp_next_request: 6 por pedido ==\n");
     {
         const uint8_t fast[] = { 0x0B, 0x23, 0x34 };
